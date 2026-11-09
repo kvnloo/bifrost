@@ -48,7 +48,7 @@ Every routing change sits on some of these axes. Section 3 says which ones a kin
 - **Model router (both modes):** scope (virtual key, user, team, customer, global) and the order between them; priority, held once per scope; enabled; the CEL inputs (`model`, `provider`, `request_type` with its `_stream` suffix, `headers` and `params` with lowercased keys, the caller's virtual key, team and customer, `budget_used`, `tokens_used`); `chain` and `routing_chain_max_depth`.
 - **Conditional router:** targets (provider and model, either alone, neither, a key pin, weights summing to 1, `ttft_timeout_ms`) and each target's fallbacks in the string, provider-only and object (`key_id`) forms. The dashboard edits one list for the router and writes it onto every target; a router step's `fallbacks` in the generator does the same.
 - **Classifier router:** the classifier (semantic, decision, llm) and its similarity or confidence floor, the phrases per tier, each tier's targets and their own fallbacks and first-token cutoff, `empty_target` (keep the request's model or pass it to the next router) for a request it cannot classify or a tier with no model, session tiers, and the request types that classify (chat and Responses, streamed and not; not embeddings).
-- **Key:** its `models` and blacklist (written in alias names), its aliases (exact, case-insensitive, regex), enabled, weight, the batch API flag; one key and a pool.
+- **Key:** its `models` and blacklist (written in alias names), its aliases (exact, case-insensitive, regex), enabled, weight, the batch API flag, the eval flag (`use_for_evals`, whose calls a model router may not move); one key and a pool.
 - **Session:** `x-bf-session-id` (and the client session headers it falls back to), `x-bf-session-ttl`, `x-bf-session-affinity` off; the route binding and the key binding.
 - **Fallback source:** the caller's (the body's `fallbacks`), a router target's (which replace the caller's), the virtual key's auto-attached ones, and the catalog's inferred ones.
 - **Upstream outcome:** success, a caller fault (400, 409, 413, 415, 422), a 429 with and without a retry hint, a 5xx, a dropped connection, a slow first token, a refused key.
@@ -94,6 +94,7 @@ Each block lists what the cases must prove and which generator they go in. For e
 - A pool of two or more keys: the share under weights (`keyDistribution`, membership, never an exact split), a disabled key, a key whose `models` or blacklist excludes the request; the errors when nothing is left (400 no key supports the model, 503 no eligible keys, 502 every key's credential refused).
 - A pin by ID and by name, and an unknown pin's error; a rule's pin winning over the caller's; a fallback's own `key_id`.
 - Batch and file requests using only batch API keys.
+- Evaluation calls (need an execute step): only keys marked `use_for_evals` serve them, and a model router does not move them off the evaluator's key, provider or model; an ordinary call in the same run, with the same model, still follows the router.
 - A direct key with the server setting on and off: it skips the pool and the virtual key's key filter, is held to the literal model name, is dropped on a fallback, and a provider refusing it returns that provider's error whatever `max_retries` is.
 
 **Session affinity** (routing wiring; no steps yet):
