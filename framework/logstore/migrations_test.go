@@ -1975,3 +1975,82 @@ func TestTraceTablesMigrationIsIdempotent(t *testing.T) {
 	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "add_trace_tables").Error)
 	require.NoError(t, migrationAddTraceTables(ctx, db, testLogger{}), "a rerun over existing tables and indexes succeeds")
 }
+
+// TestTraceSpanTotalReportedMigration pins trace_spans_add_total_reported: a database that created
+// trace_spans before the column existed gains it, and a rerun is a no-op.
+func TestTraceSpanTotalReportedMigration(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	db := store.db
+	require.True(t, db.Migrator().HasColumn(&TraceSpan{}, "total_reported"))
+	require.NoError(t, db.Migrator().DropColumn(&TraceSpan{}, "total_reported"))
+	// A span stored before the column existed.
+	now := time.Now().UTC()
+	require.NoError(t, db.Exec("INSERT INTO trace_spans (project_id, trace_id, span_id, source, start_time, total_tokens, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		"p1", "t1", "s1", TraceSourceOTel, now, 10, now, now).Error)
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "trace_spans_add_total_reported").Error)
+	require.NoError(t, migrationAddTraceSpanTotalReported(ctx, db, testLogger{}))
+	assert.True(t, db.Migrator().HasColumn(&TraceSpan{}, "total_reported"))
+	spans, err := store.ListTraceSpans(ctx, "p1", "t1")
+	require.NoError(t, err, "a span stored before the column reads back")
+	require.Len(t, spans, 1)
+	assert.False(t, spans[0].TotalReported)
+	require.NoError(t, db.Exec("DELETE FROM migrations WHERE id = ?", "trace_spans_add_total_reported").Error)
+	require.NoError(t, migrationAddTraceSpanTotalReported(ctx, db, testLogger{}), "a rerun over the existing column succeeds")
+}
+
+// TestTraceSpanTotalReportedMigration_NonRollbackable pins that rolling the column back is refused
+// while any span records an explicit total, since the part rows that would restate it may be gone.
+func TestTraceSpanTotalReportedMigration_NonRollbackable(t *testing.T) {
+	ctx := context.Background()
+	store := newTraceTestStore(t)
+	db := store.db
+	var columnDropped bool // whether the column was gone inside the rollback's transaction
+	rollback := func() error {
+		tx := db.Begin()
+		require.NoError(t, tx.Error)
+		defer tx.Rollback()
+		err := traceSpanTotalReportedRollback(ctx, tx, testLogger{})
+		columnDropped = !tx.Migrator().HasColumn(&TraceSpan{}, "total_reported")
+		return err
+	}
+	now := time.Now().UTC()
+	require.NoError(t, db.Exec("INSERT INTO trace_spans (project_id, trace_id, span_id, source, start_time, total_tokens, total_reported, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		"p1", "t1", "s1", TraceSourceOTel, now, 10, false, now, now).Error)
+	require.NoError(t, rollback(), "a column holding only derived totals can be dropped")
+	assert.True(t, columnDropped, "the allowed rollback drops the column")
+	require.NoError(t, db.Exec("UPDATE trace_spans SET total_reported = ?", true).Error)
+	err := rollback()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	assert.False(t, columnDropped, "the refused rollback leaves the column")
+	assert.True(t, db.Migrator().HasColumn(&TraceSpan{}, "total_reported"), "the refused rollback leaves the column")
+}
+
+// TestTraceSpanTotalReportedRollbackLocksBeforeProbing pins that on PostgreSQL the rollback takes
+// ACCESS EXCLUSIVE on trace_spans before it looks for explicit totals: the probe's own lock lets a
+// writer commit total_reported=true between the probe and the drop, and the drop would lose it.
+func TestTraceSpanTotalReportedRollbackLocksBeforeProbing(t *testing.T) {
+	store := newPostgresTraceTestStore(t)
+	recorder := &sqlRecorder{Interface: logger.Default.LogMode(logger.Silent)}
+	session := store.db.Session(&gorm.Session{Logger: recorder})
+	require.NoError(t, session.Transaction(func(tx *gorm.DB) error {
+		return traceSpanTotalReportedRollback(context.Background(), tx, testLogger{})
+	}))
+	lock, timeout, probe := -1, -1, -1
+	for i, sql := range recorder.statements {
+		switch {
+		case sql == "SET LOCAL statement_timeout = '30s'":
+			timeout = i
+		case sql == "LOCK TABLE trace_spans IN ACCESS EXCLUSIVE MODE":
+			lock = i
+		case strings.Contains(sql, "total_reported = ") && strings.Contains(sql, "SELECT"):
+			probe = i
+		}
+	}
+	require.NotEqual(t, -1, lock, "rollback must lock trace_spans")
+	require.NotEqual(t, -1, probe, "rollback must probe for explicit totals")
+	require.Less(t, lock, probe, "the lock must precede the probe, or a writer can commit between the probe and the drop")
+	require.NotEqual(t, -1, timeout, "rollback must bound the probe with a statement timeout")
+	require.Less(t, timeout, probe, "the statement timeout must be set before the probe runs")
+}
