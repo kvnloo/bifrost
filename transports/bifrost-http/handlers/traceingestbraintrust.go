@@ -276,6 +276,11 @@ func (h *TraceIngestHandler) braintrustLogs3(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, "rows must be a list")
 		return
 	}
+	// Dataset records go to their evals dataset. The rest of the flush is spans.
+	if _, err := h.addBraintrustDatasetRows(storeCtx, ctx, principal, rows); err != nil {
+		h.failDataset(ctx, err)
+		return
+	}
 	rowIDs, projects, err := h.ingestBraintrustRows(ctx, principal, rows)
 	if err != nil {
 		h.fail(ctx, err)
@@ -321,9 +326,9 @@ func (h *TraceIngestHandler) ingestBraintrustRows(ctx *fasthttp.RequestCtx, prin
 			}
 		}
 		rowID := stringField(row, "id")
-		if mapped.DatasetID != "" && mapped.ExperimentID == "" && mapped.ProjectID == "" {
+		if mapped.DatasetID != "" && mapped.ExperimentID == "" {
 			rowIDs = append(rowIDs, rowID)
-			continue // a dataset record, not a span
+			continue // a dataset record, not a span: it went to its evals dataset
 		}
 		// A project named only by an experiment id is looked up, never created: the id's shape
 		// does not prove its project exists, and a project named after it would be wrong.
