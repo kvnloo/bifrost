@@ -48,7 +48,7 @@ type ConfigStore interface {
 
 // Config tunes the ingest path. The zero value is usable.
 type Config struct {
-	// CommitWindow is how long the committer waits for more requests before it writes a batch.
+	// CommitWindow is an extra wait for more requests before a batch is written (see commitLoop).
 	CommitWindow time.Duration
 	// MaxBatchParts caps one commit. A request is never split across commits.
 	MaxBatchParts int
@@ -69,9 +69,6 @@ type Config struct {
 }
 
 func (c Config) withDefaults() Config {
-	if c.CommitWindow <= 0 {
-		c.CommitWindow = 5 * time.Millisecond
-	}
 	if c.MaxBatchParts <= 0 {
 		c.MaxBatchParts = 2000
 	}
@@ -184,6 +181,8 @@ type rateWindow struct {
 type commitRequest struct {
 	parts   []*logstore.TraceSpanPart
 	spans   []*SpanPart               // same order as parts
+	scores  []*logstore.TraceScore    // written with the parts, in the same commit
+	keys    []logstore.TraceKey       // the trace of each score, for the rollup
 	project *tables.TableTraceProject // the project the request was resolved against
 	hidden  bool
 	result  chan error
@@ -544,7 +543,7 @@ func (s *Service) Ingest(ctx context.Context, principal *Principal, project *tab
 	if err := s.allowRate(len(spans)); err != nil {
 		return err
 	}
-	return s.ingest(ctx, principal, project, source, spans)
+	return s.ingest(ctx, principal, project, source, spans, nil)
 }
 
 // Admit charges spans against the principal's rate limit once, for a request that then stores them
@@ -565,10 +564,28 @@ func (s *Service) IngestAdmitted(ctx context.Context, principal *Principal, proj
 	if !principal.allows(project.ID) {
 		return ErrForbidden
 	}
-	return s.ingest(ctx, principal, project, source, spans)
+	return s.ingest(ctx, principal, project, source, spans, nil)
 }
 
-func (s *Service) ingest(ctx context.Context, principal *Principal, project *tables.TableTraceProject, source string, spans []*SpanPart) error {
+// IngestWithScores is Ingest for a request that also carries scores, as a Langfuse batch does. The
+// scores are written by the commit that writes the spans, so a Barrier queued meanwhile covers both:
+// storing them in a second step lets a barrier answer between the two.
+func (s *Service) IngestWithScores(ctx context.Context, principal *Principal, project *tables.TableTraceProject, source string, spans []*SpanPart, scores []*logstore.TraceScore) error {
+	if len(scores) == 0 {
+		return s.Ingest(ctx, principal, project, source, spans)
+	}
+	if !principal.allows(project.ID) {
+		return ErrForbidden
+	}
+	if len(spans) > 0 {
+		if err := s.allowRate(len(spans)); err != nil {
+			return err
+		}
+	}
+	return s.ingest(ctx, principal, project, source, spans, scores)
+}
+
+func (s *Service) ingest(ctx context.Context, principal *Principal, project *tables.TableTraceProject, source string, spans []*SpanPart, scores []*logstore.TraceScore) error {
 	settings := s.clientSettings()
 	hidden := !principal.LogContent || (settings != nil && settings.DisableContentLogging)
 	rules := s.masksFor(project)
@@ -610,6 +627,9 @@ func (s *Service) ingest(ctx context.Context, principal *Principal, project *tab
 		span.ReceivedAt, span.ID = received, stored.ID
 		request.parts = append(request.parts, stored)
 		request.spans = append(request.spans, span)
+	}
+	if len(scores) > 0 {
+		request.scores, request.keys = s.prepareScores(project, scores)
 	}
 	if err := s.enqueue(ctx, request); err != nil {
 		return err
@@ -676,6 +696,9 @@ func (s *Service) spanExpiry(project *tables.TableTraceProject, from time.Time) 
 }
 
 // commitLoop is the group commit: requests that arrive within one commit window share one write.
+// With a zero CommitWindow, the default, a batch is written as soon as nothing more is queued: a
+// lone request is written at once, and requests that arrive during a write share the next one. A
+// non-zero window is meant only for a store that is slow per write.
 func (s *Service) commitLoop() {
 	defer s.wg.Done()
 	defer close(s.exited)
@@ -689,18 +712,32 @@ func (s *Service) commitLoop() {
 			return
 		}
 		parts := len(batch[0].parts)
-		timer := time.NewTimer(s.cfg.CommitWindow)
-	collect:
+		// Take what is already queued. Requests that arrived while the last batch was being written
+		// are waiting here, so batches grow with load by themselves and an idle service adds no wait.
+	queued:
 		for parts < s.cfg.MaxBatchParts {
 			select {
 			case request := <-s.requests:
 				batch = append(batch, request)
 				parts += len(request.parts)
-			case <-timer.C:
-				break collect
+			default:
+				break queued
 			}
 		}
-		timer.Stop()
+		if s.cfg.CommitWindow > 0 {
+			timer := time.NewTimer(s.cfg.CommitWindow)
+		collect:
+			for parts < s.cfg.MaxBatchParts {
+				select {
+				case request := <-s.requests:
+					batch = append(batch, request)
+					parts += len(request.parts)
+				case <-timer.C:
+					break collect
+				}
+			}
+			timer.Stop()
+		}
 		s.commit(batch)
 	}
 }
@@ -733,7 +770,7 @@ func (s *Service) commit(batch []*commitRequest) {
 	}
 	for _, request := range kept {
 		// A request with nothing to store, such as a barrier, wrote nothing that could fail.
-		if len(request.parts) == 0 {
+		if len(request.parts) == 0 && len(request.scores) == 0 {
 			request.result <- nil
 			continue
 		}
@@ -749,7 +786,7 @@ func (s *Service) commit(batch []*commitRequest) {
 func (s *Service) liveProjects(ctx context.Context, batch []*commitRequest) (kept, dropped []*commitRequest) {
 	alive := make(map[string]bool)
 	for _, request := range batch {
-		if len(request.parts) == 0 || request.project == nil {
+		if (len(request.parts) == 0 && len(request.scores) == 0) || request.project == nil {
 			kept = append(kept, request)
 			continue
 		}
@@ -789,10 +826,13 @@ func (s *Service) write(ctx context.Context, batch []*commitRequest) error {
 	fresh := make(map[spanRef][]*SpanPart)
 	meta := make(map[spanRef]*commitRequest)
 	source := make(map[spanRef]string)
+	// held maps a part id to the part this batch already holds decoded.
+	held := make(map[string]*SpanPart)
 	for _, request := range batch {
 		parts = append(parts, request.parts...)
 		for i, span := range request.spans {
 			ref := spanRef{request.parts[i].ProjectID, span.TraceID, span.SpanID}
+			held[span.ID] = span
 			fresh[ref] = append(fresh[ref], span)
 			meta[ref] = request
 			if source[ref] == "" {
@@ -800,12 +840,20 @@ func (s *Service) write(ctx context.Context, batch []*commitRequest) error {
 			}
 		}
 	}
+	var direct []*logstore.TraceScore
+	var directKeys []logstore.TraceKey
+	for _, request := range batch {
+		direct = append(direct, request.scores...)
+		directKeys = append(directKeys, request.keys...)
+	}
 	// A batch of barriers only has to be answered.
-	if len(parts) == 0 {
+	if len(parts) == 0 && len(direct) == 0 {
 		return nil
 	}
-	if _, err := s.store.BatchCreateTraceSpanParts(ctx, parts); err != nil {
-		return fmt.Errorf("failed to store span parts: %w", err)
+	if len(parts) > 0 {
+		if _, err := s.store.BatchCreateTraceSpanParts(ctx, parts); err != nil {
+			return fmt.Errorf("failed to store span parts: %w", err)
+		}
 	}
 
 	byTrace := make(map[logstore.TraceKey][]string)
@@ -831,7 +879,7 @@ func (s *Service) write(ctx context.Context, batch []*commitRequest) error {
 		var comments []*logstore.TraceComment
 		seen := make(map[logstore.TraceKey]string, len(pending))
 		for key, spanIDs := range pending {
-			result, err := s.foldTrace(ctx, key, spanIDs, fresh, meta, source)
+			result, err := s.foldTrace(ctx, key, spanIDs, held, fresh, meta, source)
 			if err != nil {
 				return err
 			}
@@ -863,10 +911,35 @@ func (s *Service) write(ctx context.Context, batch []*commitRequest) error {
 		}
 		pending = next
 	}
+	if len(direct) > 0 {
+		if len(batch) > 1 {
+			// Two requests of the batch can carry the same score id; a multi-row upsert refuses that.
+			direct = lastScoreCopies(direct)
+		}
+		if err := s.store.UpsertTraceScores(ctx, direct); err != nil {
+			return fmt.Errorf("failed to store scores: %w", err)
+		}
+		dirty = append(dirty, directKeys...)
+	}
 	if err := s.store.MarkTracesDirty(ctx, dirty); err != nil {
 		return fmt.Errorf("failed to queue trace rollups: %w", err)
 	}
 	return nil
+}
+
+// lastScoreCopies keeps one score per id, the last one sent, in first-seen order.
+func lastScoreCopies(scores []*logstore.TraceScore) []*logstore.TraceScore {
+	at := make(map[string]int, len(scores))
+	unique := scores[:0:0]
+	for _, score := range scores {
+		if i, seen := at[score.ID]; seen {
+			unique[i] = score
+			continue
+		}
+		at[score.ID] = len(unique)
+		unique = append(unique, score)
+	}
+	return unique
 }
 
 // maxFoldAttempts bounds how often a batch's spans are folded again because another writer stored
@@ -876,13 +949,13 @@ const maxFoldAttempts = 5
 // partIDs names the parts stored for the spans, in a form two reads compare equal only when they
 // saw the same parts.
 func (s *Service) partIDs(ctx context.Context, key logstore.TraceKey, spanIDs []string) (string, error) {
-	stored, err := s.store.ListTraceSpanPartsForSpans(ctx, key.ProjectID, key.TraceID, spanIDs)
+	headers, err := s.store.ListTraceSpanPartHeadersForSpans(ctx, key.ProjectID, key.TraceID, spanIDs)
 	if err != nil {
 		return "", fmt.Errorf("failed to load span parts: %w", err)
 	}
-	ids := make([]string, len(stored))
-	for i, part := range stored {
-		ids[i] = part.ID
+	ids := make([]string, len(headers))
+	for i, header := range headers {
+		ids[i] = header.ID
 	}
 	slices.Sort(ids)
 	return strings.Join(ids, ","), nil
@@ -897,26 +970,46 @@ type foldResult struct {
 }
 
 // foldTrace folds the touched spans of one trace from their stored parts.
-func (s *Service) foldTrace(ctx context.Context, key logstore.TraceKey, spanIDs []string, fresh map[spanRef][]*SpanPart, meta map[spanRef]*commitRequest, source map[spanRef]string) (*foldResult, error) {
+func (s *Service) foldTrace(ctx context.Context, key logstore.TraceKey, spanIDs []string, held map[string]*SpanPart, fresh map[spanRef][]*SpanPart, meta map[spanRef]*commitRequest, source map[spanRef]string) (*foldResult, error) {
 	result := &foldResult{}
-	storedParts, err := s.store.ListTraceSpanPartsForSpans(ctx, key.ProjectID, key.TraceID, spanIDs)
+	// The parts are read back so a part another request or node stored is folded in too. Only
+	// their headers: a part this batch just wrote is already in memory, and decoding its JSON
+	// again was a third of ingest allocation. Payloads are fetched for the other parts alone.
+	headers, err := s.store.ListTraceSpanPartHeadersForSpans(ctx, key.ProjectID, key.TraceID, spanIDs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load span parts: %w", err)
 	}
-	ids := make([]string, len(storedParts))
-	for i, stored := range storedParts {
-		ids[i] = stored.ID
+	ids := make([]string, len(headers))
+	var missing []string
+	for i, header := range headers {
+		ids[i] = header.ID
+		if held[header.ID] == nil {
+			missing = append(missing, header.ID)
+		}
 	}
 	slices.Sort(ids)
 	result.partIDs = strings.Join(ids, ",")
+	earlier, err := s.store.FindTraceSpanParts(ctx, missing)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load span parts: %w", err)
+	}
+	decoded := make(map[string]*SpanPart, len(earlier))
+	for _, stored := range earlier {
+		// A part that no longer decodes is skipped, never a reason to fail the batch.
+		if part, err := partFromStored(stored); err == nil {
+			decoded[stored.ID] = part
+		}
+	}
 	all := make(map[string][]*SpanPart, len(spanIDs))
-	for _, stored := range storedParts {
-		part, err := partFromStored(stored)
-		if err != nil {
-			// A part that no longer decodes is skipped, never a reason to fail the batch.
+	for _, header := range headers {
+		part := held[header.ID]
+		if part != nil {
+			// The stored receive time is the first one when the same part was sent before.
+			part.ReceivedAt = header.ReceivedAt
+		} else if part = decoded[header.ID]; part == nil {
 			continue
 		}
-		all[stored.SpanID] = append(all[stored.SpanID], part)
+		all[header.SpanID] = append(all[header.SpanID], part)
 	}
 	spanKeys := make([]logstore.TraceSpanKey, len(spanIDs))
 	for i, id := range spanIDs {
@@ -950,6 +1043,27 @@ func (s *Service) foldTrace(ctx context.Context, key logstore.TraceKey, spanIDs 
 			span.Source = stored.Source
 		}
 		span.ContentHidden = span.ContentHidden || request.hidden
+		if len(s.hooks) > 0 {
+			// The span shares its maps and lists with the held parts, which a retried fold reads
+			// again. Hooks get their own copies, so an edit never reaches the next pass.
+			if span.MetadataParsed != nil {
+				span.MetadataParsed = copyValue(span.MetadataParsed).(map[string]any)
+			}
+			if span.AttributesParsed != nil {
+				span.AttributesParsed = copyValue(span.AttributesParsed).(map[string]any)
+			}
+			span.TagsParsed = slices.Clone(span.TagsParsed)
+			span.ParentSpanIDsParsed = slices.Clone(span.ParentSpanIDsParsed)
+			if span.EndTime != nil {
+				span.EndTime = new(*span.EndTime)
+			}
+			if span.Cost != nil {
+				span.Cost = new(*span.Cost)
+			}
+			if span.TimeToFirstTokenMs != nil {
+				span.TimeToFirstTokenMs = new(*span.TimeToFirstTokenMs)
+			}
+		}
 		for _, hook := range s.hooks {
 			hook(ctx, span)
 		}
@@ -972,11 +1086,21 @@ func (s *Service) foldTrace(ctx context.Context, key logstore.TraceKey, spanIDs 
 
 // rowID derives a stable id, so a score or comment sent again replaces its first copy.
 func rowID(fields ...string) string {
-	h := sha256.New()
+	size := 0
 	for _, field := range fields {
-		fmt.Fprintf(h, "%d:%s", len(field), field)
+		size += len(field) + 4
 	}
-	return hex.EncodeToString(h.Sum(nil))[:40]
+	// The hashed bytes are "<len>:<field>" for each field, in order. Stored ids depend on them.
+	buf := make([]byte, 0, size)
+	for _, field := range fields {
+		buf = strconv.AppendInt(buf, int64(len(field)), 10)
+		buf = append(buf, ':')
+		buf = append(buf, field...)
+	}
+	sum := sha256.Sum256(buf)
+	var encoded [sha256.Size * 2]byte
+	hex.Encode(encoded[:], sum[:])
+	return string(encoded[:40])
 }
 
 // rollupLoop rebuilds the rollup row of every trace marked dirty.
