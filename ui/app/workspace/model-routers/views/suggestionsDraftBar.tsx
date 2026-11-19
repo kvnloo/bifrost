@@ -6,6 +6,12 @@ import { useTranslation } from "react-i18next";
 interface Props {
 	// Groups accepted from Suggestions and staged in the draft.
 	groups: number;
+	// A decision-model router's staged examples are tested on their groups'
+	// requests rather than replayed against the window.
+	testsExamples?: boolean;
+	// False while the draft switches the classifier and the switch is not
+	// saved: the gateway tests against the saved router, so testing waits.
+	testable?: boolean;
 	// Whether the impact of the draft is what is on screen.
 	onImpact: boolean;
 	canSave: boolean;
@@ -25,6 +31,8 @@ interface Props {
 // impact reviewed, and, from the review, applied with the rest of the draft.
 export default function SuggestionsDraftBar({
 	groups,
+	testsExamples = false,
+	testable = true,
 	onImpact,
 	canSave,
 	isSaving,
@@ -68,11 +76,16 @@ export default function SuggestionsDraftBar({
 						{t("apply")}
 					</Button>
 				) : (
-					<Button type="button" size="sm" onClick={onReviewImpact} data-testid="complexity-suggestions-draft-review">
-						{t("reviewImpact")}
+					<Button type="button" size="sm" onClick={onReviewImpact} disabled={!testable} data-testid="complexity-suggestions-draft-review">
+						{testsExamples ? t("testExamples") : t("reviewImpact")}
 					</Button>
 				)}
 			</div>
+			{!testable && !onImpact && (
+				<p className="text-muted-foreground w-full text-xs" data-testid="complexity-suggestions-draft-save-classifier">
+					{t("saveClassifierToTest")}
+				</p>
+			)}
 			{error ? (
 				<p role="alert" className="text-destructive w-full text-xs" data-testid="complexity-suggestions-draft-error">
 					{error}

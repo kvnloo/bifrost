@@ -16,9 +16,10 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import RunNowDialog from "./runNowDialog";
 import SuggestionGroupsTable, { GroupList } from "./suggestionGroupsTable";
+import SuggestionExamplesTestView from "./suggestionExamplesTestView";
 import SuggestionImpactView from "./suggestionImpactView";
 import SuggestionRunCard from "./suggestionRunCard";
-import { runInProgress, StagedSuggestion } from "./suggestions.utils";
+import { combinedRefusal, runInProgress, StagedSuggestion, StageResult, StagingRefusal, SuggestionKind } from "./suggestions.utils";
 
 interface Props {
 	// The router these suggestions belong to.
@@ -28,18 +29,20 @@ interface Props {
 	// it is saved.
 	enabled: boolean;
 	lookbackDays: number;
+	// Phrases for a semantic router's phrase lists, or examples for a
+	// decision-model router's tier guidance.
+	kind: SuggestionKind;
 	staged: StagedSuggestion[];
-	// The draft phrase lists, staged suggestions included.
-	keywords: EditableKeywordConfig;
-	// Phrases each tier's draft list holds now, staged ones included.
+	// Phrases (or examples) each tier's draft list holds now, staged ones included.
 	tierCounts: Record<DecisionTier, number>;
 	// The similarity floor a nearest phrase must clear; 0 or absent means none.
 	minSimilarity?: number;
 	// The floor the draft would save, for replaying the draft's impact.
 	draftMinSimilarity?: number;
-	// Phrases the bank can still take before the cap.
-	remainingPhrases: number;
-	onStage: (suggestion: Suggestion, tier: DecisionTier, phrases: string[]) => number;
+	// Whether what is staged can be tested against the saved router; false
+	// while the draft switches the classifier and that switch is not saved.
+	testable: boolean;
+	onStage: (suggestion: Suggestion, tier: DecisionTier, phrases: string[]) => StageResult;
 	onUnstage: (id: string) => void;
 	// Reports whether the edit was taken.
 	onEditStaged: (id: string, from: string, to: string) => boolean;
@@ -68,12 +71,12 @@ export default function SuggestionsTab({
 	canUpdate,
 	enabled,
 	lookbackDays,
+	kind,
 	staged,
-	keywords,
 	tierCounts,
 	minSimilarity,
 	draftMinSimilarity,
-	remainingPhrases,
+	testable,
 	onStage,
 	onUnstage,
 	onEditStaged,
@@ -170,19 +173,31 @@ export default function SuggestionsTab({
 		// the lists or the draft, or the lists are full. Said, not dropped
 		// silently, since they stay pending.
 		let skipped = 0;
+		const refusals: StagingRefusal[] = [];
 		for (const group of groups) {
 			const tier = tierOf(group);
 			if (!tier) continue;
-			if (onStage(group, tier, group.phrases) > 0) added.push(group.id);
-			else skipped++;
+			const result = onStage(group, tier, group.phrases);
+			if (result.added > 0) added.push(group.id);
+			else {
+				skipped++;
+				if (result.refusal) refusals.push(result.refusal);
+			}
 		}
 		if (added.length === 0) {
-			toast.info(remainingPhrases === 0 ? t("atCap") : t("alreadyInBank"), TOAST_POSITION);
+			const examples = kind === "examples";
+			const atCap = combinedRefusal(refusals) === "atCap";
+			toast.info(
+				atCap ? (examples ? t("atCapExamples") : t("atCap")) : examples ? t("alreadyInExamples") : t("alreadyInBank"),
+				TOAST_POSITION,
+			);
 			return;
 		}
 		toast.success(t("acceptedGroups", { count: added.length }), {
 			...TOAST_POSITION,
-			...(skipped > 0 ? { description: t("acceptedSkipped", { count: skipped }) } : {}),
+			...(skipped > 0
+				? { description: kind === "examples" ? t("acceptedSkippedExamples", { count: skipped }) : t("acceptedSkipped", { count: skipped }) }
+				: {}),
 			action: { label: t("undo"), onClick: () => added.forEach((id) => unstageRef.current(id)) },
 		});
 	};
@@ -220,7 +235,14 @@ export default function SuggestionsTab({
 
 	// The impact view replays what is staged, so with nothing staged the list
 	// shows instead; the view stays in the URL and opens once a group is staged.
-	if (view === "impact" && staged.length > 0) {
+	// A decision-model router routes by asking its decision model, so it has
+	// no replay: its staged examples are tried on their groups' requests.
+	// Neither view opens while the draft's classifier is not saved: the
+	// gateway would test against the saved one and refuse.
+	if (view === "impact" && staged.length > 0 && testable && kind === "examples") {
+		return <SuggestionExamplesTestView routerId={routerId} staged={staged} tierLabel={tierLabel} onBack={() => void setView(null)} />;
+	}
+	if (view === "impact" && staged.length > 0 && testable) {
 		const groupOfPhrase = (phrase: string) => staged.find((entry) => entry.phrases.includes(phrase))?.id;
 		return (
 			<SuggestionImpactView
@@ -245,7 +267,7 @@ export default function SuggestionsTab({
 				<Alert variant="info" data-testid="complexity-suggestions-off-callout">
 					<Sparkles className="h-4 w-4" />
 					<AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-						<span>{t("offCallout")}</span>
+						<span>{kind === "examples" ? t("offCalloutExamples") : t("offCallout")}</span>
 						{canUpdate && (
 							<Button
 								type="button"
@@ -305,6 +327,7 @@ export default function SuggestionsTab({
 						awaiting={awaiting}
 						onRun={() => setRunDialogOpen(true)}
 						onOpenSettings={onOpenSettings}
+						kind={kind}
 					/>
 					{(storedCount > 0 || staged.length > 0) && (
 						<SuggestionGroupsTable
@@ -319,6 +342,7 @@ export default function SuggestionsTab({
 							hasMore={!listLoading && hasNextPage}
 							loadingMore={isFetchingNextPage}
 							onLoadMore={() => void fetchNextPage()}
+							kind={kind}
 							staged={staged}
 							tierCounts={tierCounts}
 							minSimilarity={minSimilarity}

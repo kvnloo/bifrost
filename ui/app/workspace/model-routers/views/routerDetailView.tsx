@@ -12,7 +12,8 @@ import {
 	useSetModelRouterRoutingMutation,
 	useUpdateModelRouterMutation,
 } from "@/lib/store/apis/governanceApi";
-import { isConditionalRouter, MAX_SEMANTIC_PHRASES } from "@/lib/types/modelRouters";
+import { isConditionalRouter } from "@/lib/types/modelRouters";
+import { draftTestable, TIER_LIST_KEYS } from "./suggestions.utils";
 import SuggestionsDraftBar from "./suggestionsDraftBar";
 import SuggestionsTab, { suggestionsViewParser } from "./suggestionsTab";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
@@ -124,15 +125,24 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 	// A conditional router has no classifier, so it has no Classifier or
 	// Suggestions tab, and its overview is its whole page.
 	const conditional = isConditionalRouter(data);
-	const showSuggestions = !conditional && suggestionsFlagOn && config.live.classifier === "semantic";
-	// Suggestions only serve the semantic classifier, and only show with their
-	// flag on, so a link to a tab the router does not have lands on its overview.
+	// Suggestions serve the semantic classifier (phrases) and the decision
+	// model (tier examples), and only show with their flag on, so a link to
+	// a tab the router does not have lands on its overview.
+	const showSuggestions =
+		!conditional && suggestionsFlagOn && (config.live.classifier === "semantic" || config.live.classifier === "decision");
 	const currentTab: RouterTab = (tab === "suggestions" && !showSuggestions) || (tab === "configuration" && conditional) ? "overview" : tab;
 	const turnOn = () => {
 		setRouting({ id: routerId, routing: { enabled: true } })
 			.unwrap()
 			.then(() => toast.success(tmr("turnedOn", { name: data.name }), { position: "top-right" }))
 			.catch((err) => toast.error(tmr("toggleFailed", { name: data.name, error: getErrorMessage(err) })));
+	};
+	const suggestionKind = config.staging.kind;
+	const stagingLists = config.staging.lists;
+	const tierCounts = {
+		SIMPLE: stagingLists?.[TIER_LIST_KEYS.SIMPLE].length ?? 0,
+		MEDIUM: stagingLists?.[TIER_LIST_KEYS.MEDIUM].length ?? 0,
+		COMPLEX: stagingLists?.[TIER_LIST_KEYS.COMPLEX].length ?? 0,
 	};
 
 	const confirmDelete = () => {
@@ -256,22 +266,22 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 							canUpdate={canUpdate}
 							enabled={Boolean(data.suggestions?.enabled)}
 							lookbackDays={data.suggestions?.lookback_days ?? config.live.suggestions.lookback_days}
+							kind={suggestionKind}
 							staged={config.staging.active}
-							keywords={config.live.keywords ?? config.form.getValues("keywords")}
-							tierCounts={{
-								SIMPLE: config.live.keywords?.simple_keywords.length ?? 0,
-								MEDIUM: config.live.keywords?.medium_keywords.length ?? 0,
-								COMPLEX: config.live.keywords?.complex_keywords.length ?? 0,
-							}}
-							minSimilarity={data.semantic?.min_similarity}
+							tierCounts={tierCounts}
+							// The similarity cutoff and the capture status are the semantic
+							// classifier's: a decision-model router has neither.
+							minSimilarity={suggestionKind === "phrases" ? data.semantic?.min_similarity : undefined}
 							draftMinSimilarity={config.live.semantic?.min_similarity}
-							remainingPhrases={Math.max(0, MAX_SEMANTIC_PHRASES - config.derived.totalPhrases)}
+							testable={draftTestable(suggestionKind, data.classifier)}
 							onStage={config.staging.stage}
 							onUnstage={config.staging.unstage}
 							onEditStaged={config.staging.edit}
-							stagingLocked={config.isSaving}
+							// A decision router's guidance is staged into only once its
+							// shipped examples have filled it.
+							stagingLocked={config.isSaving || !config.staging.ready}
 							onOpenSettings={() => config.sheets.setOpen("suggestions")}
-							captureUnavailableReason={config.status.semantic?.capture_unavailable_reason}
+							captureUnavailableReason={suggestionKind === "phrases" ? config.status.semantic?.capture_unavailable_reason : undefined}
 						/>
 					</TabsContent>
 				)}
@@ -280,6 +290,8 @@ export default function RouterDetailView({ routerId, onBack }: RouterDetailViewP
 			{showSuggestions && config.staging.active.length > 0 && (
 				<SuggestionsDraftBar
 					groups={config.staging.active.length}
+					testsExamples={suggestionKind === "examples"}
+					testable={draftTestable(suggestionKind, data.classifier)}
 					onImpact={currentTab === "suggestions" && suggestionsView === "impact"}
 					canSave={config.canSave}
 					isSaving={config.isSaving}
