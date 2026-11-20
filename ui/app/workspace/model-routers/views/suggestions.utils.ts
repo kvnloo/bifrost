@@ -17,6 +17,7 @@ import {
 import {
 	isDecisionGuidanceEmpty,
 	unsetDecisionGuidanceFills,
+	usesDecision,
 	type DecisionGuidanceField,
 	type DecisionGuidanceFormValues,
 } from "./classifierFormSchema";
@@ -28,10 +29,11 @@ import {
 
 export interface StagedSuggestion {
 	id: string;
-	// The lists it was staged into: the draft holds a router's phrase lists and
-	// its decision examples at once, and the same text can be in both.
-	kind: SuggestionKind;
 	tier: DecisionTier;
+	// The draft list it was added to: a semantic router's phrases, or a
+	// decision-model router's tier examples or tier signals. The draft holds
+	// all of them at once, and the same text can be in more than one.
+	list: StagingList;
 	// The phrases as they now stand in the draft, edits included.
 	phrases: string[];
 }
@@ -87,28 +89,31 @@ export function replacePhrase(keywords: EditableKeywordConfig, tier: DecisionTie
 	return { ...keywords, [key]: keywords[key].map((phrase) => (phrase === from ? to : phrase)) };
 }
 
-// A decision-model router's suggestions are examples for its decision
-// guidance. Staging edits them through the same helpers as phrases, with each
-// tier's examples standing in for that tier's phrase list: exampleLists reads
-// them that way and withExampleLists writes them back.
+// A decision-model router's suggestions are examples and signals for its
+// decision guidance. Staging edits them through the same helpers as phrases,
+// with each tier's examples (or signals) standing in for that tier's phrase
+// list: criteriaLists reads them that way and withCriteriaLists writes them
+// back.
 export type SuggestionKind = "phrases" | "examples";
+export type StagingList = "phrases" | "examples" | "signals";
+type CriteriaList = Exclude<StagingList, "phrases">;
 
 type TierCriteria = Record<DecisionTier, { definition: string; signals: string[]; examples: string[] }>;
 
-export function exampleLists(criteria: TierCriteria): EditableKeywordConfig {
+export function criteriaLists(criteria: TierCriteria, list: CriteriaList): EditableKeywordConfig {
 	return {
-		simple_keywords: criteria.SIMPLE.examples,
-		medium_keywords: criteria.MEDIUM.examples,
-		complex_keywords: criteria.COMPLEX.examples,
+		simple_keywords: criteria.SIMPLE[list],
+		medium_keywords: criteria.MEDIUM[list],
+		complex_keywords: criteria.COMPLEX[list],
 	};
 }
 
-export function withExampleLists<T extends TierCriteria>(criteria: T, lists: EditableKeywordConfig): T {
+export function withCriteriaLists<T extends TierCriteria>(criteria: T, list: CriteriaList, lists: EditableKeywordConfig): T {
 	return {
 		...criteria,
-		SIMPLE: { ...criteria.SIMPLE, examples: lists.simple_keywords },
-		MEDIUM: { ...criteria.MEDIUM, examples: lists.medium_keywords },
-		COMPLEX: { ...criteria.COMPLEX, examples: lists.complex_keywords },
+		SIMPLE: { ...criteria.SIMPLE, [list]: lists.simple_keywords },
+		MEDIUM: { ...criteria.MEDIUM, [list]: lists.medium_keywords },
+		COMPLEX: { ...criteria.COMPLEX, [list]: lists.complex_keywords },
 	};
 }
 
@@ -141,11 +146,14 @@ export function draftTestable(kind: SuggestionKind, savedClassifier: string | un
 	return (kind === "examples") === (savedClassifier === "decision");
 }
 
-export type StagingRefusal = "atCap" | "duplicate";
+// StagingRefusal is why staging a suggestion added nothing: no room in its
+// list, every item listed already, or a signal with the draft on a classifier
+// other than the decision model, which has no signal lists.
+export type StagingRefusal = "atCap" | "duplicate" | "needsDecision";
 
 // StageResult is what staging one suggestion did: how many items it added,
-// and why it added none.
-export type StageResult = { added: number; refusal: StagingRefusal | null };
+// why it added none, and the list it was staged into (null when it had none).
+export type StageResult = { added: number; refusal: StagingRefusal | null; list: StagingList | null };
 
 // stagingRefusal says why staging a suggestion adds nothing, from the items
 // it would add that are not listed yet (fresh) and the room its tier has:
@@ -158,22 +166,72 @@ export function stagingRefusal(fresh: number, room: number): StagingRefusal | nu
 	return null;
 }
 
-// combinedRefusal is what several groups that staged nothing are reported as:
-// at cap when any was refused for room, otherwise already listed.
-export function combinedRefusal(refusals: StagingRefusal[]): StagingRefusal {
-	return refusals.includes("atCap") ? "atCap" : "duplicate";
+export type RefusalMessage =
+	| "signalsNeedDecision"
+	| "atCap"
+	| "atCapExamples"
+	| "atCapSignals"
+	| "alreadyInBank"
+	| "alreadyInExamples"
+	| "alreadyInSignals";
+
+// refusalMessage is the message for groups that staged nothing, named for the
+// list they were meant for: a signal refused with the draft off the decision
+// model first, since saying so is what lets it be accepted; then room, when
+// any group was refused for room; otherwise already listed. With no refusal
+// recorded it falls back to the kind staged.
+export function refusalMessage(kind: SuggestionKind, refusals: { refusal: StagingRefusal; list: StagingList | null }[]): RefusalMessage {
+	if (refusals.some((r) => r.refusal === "needsDecision")) return "signalsNeedDecision";
+	const atCap = refusals.find((r) => r.refusal === "atCap");
+	const list = (atCap ?? refusals[0])?.list ?? (kind === "examples" ? "examples" : "phrases");
+	if (atCap) return list === "signals" ? "atCapSignals" : list === "examples" ? "atCapExamples" : "atCap";
+	return list === "signals" ? "alreadyInSignals" : list === "examples" ? "alreadyInExamples" : "alreadyInBank";
+}
+
+// dragRows is what a drag starting on a row carries: the selection when the
+// row is selected, else the row, without signals, since a signal is written
+// for its own tier and so has no tier to be dropped on.
+export function dragRows<T extends Pick<Suggestion, "id" | "category">>(row: T, selected: Set<string>, selectedRows: T[]): T[] {
+	return (selected.has(row.id) ? selectedRows : [row]).filter((candidate) => !isSignal(candidate));
+}
+
+export function exampleLists(criteria: TierCriteria): EditableKeywordConfig {
+	return criteriaLists(criteria, "examples");
+}
+
+// isSignal reports whether a suggestion is a decision-model router's tier
+// signal: one per row, written for its tier from several groups.
+export function isSignal(suggestion: Pick<Suggestion, "category">): boolean {
+	return suggestion.category === "signal";
+}
+
+// savedStagingLists is the draft lists a save of these values stores: the
+// phrase lists always, and a decision router's examples and signals while the
+// decision block is sent, as the classifier or as the semantic classifier's
+// fallback (usesDecision). An entry staged into another list is not saved,
+// so it is not shown as staged or marked accepted until a switch back.
+export function savedStagingLists(values: { classifier: string; semantic: { fallback: string } }): StagingList[] {
+	return usesDecision(values) ? ["phrases", "examples", "signals"] : ["phrases"];
+}
+
+// stagingListFor is the draft list a suggestion is added to; null for a
+// signal while the draft is on a classifier with no signal lists.
+export function stagingListFor(kind: SuggestionKind, suggestion: Pick<Suggestion, "category">): StagingList | null {
+	if (isSignal(suggestion)) return kind === "examples" ? "signals" : null;
+	return kind === "phrases" ? "phrases" : "examples";
 }
 
 // stagingRoom is how many more items a tier's list can take: phrases share
-// one bank-wide cap, while each decision tier holds its own count of examples.
+// one bank-wide cap, while each decision tier holds its own count of examples
+// and of signals (perTier, the bound of the list given).
 export function stagingRoom(
-	kind: SuggestionKind,
+	list: StagingList,
 	lists: EditableKeywordConfig,
 	tier: DecisionTier,
 	phraseCap: number,
-	examplesPerTier: number,
+	perTier: number,
 ): number {
-	if (kind === "examples") return Math.max(0, examplesPerTier - lists[TIER_LIST_KEYS[tier]].length);
+	if (list !== "phrases") return Math.max(0, perTier - lists[TIER_LIST_KEYS[tier]].length);
 	const total = lists.simple_keywords.length + lists.medium_keywords.length + lists.complex_keywords.length;
 	return Math.max(0, phraseCap - total);
 }
@@ -200,46 +258,58 @@ export function stagedPhraseCount(staged: StagedSuggestion[]): number {
 	return staged.reduce((sum, entry) => sum + entry.phrases.length, 0);
 }
 
-// stillStaged is the entries staged into lists of this kind whose phrases are
-// still in them. One whose phrases were all removed from the list on the
-// configuration tab is dropped: the suggestion is no longer being accepted.
-// Entries of the other kind are left out, so nothing done with these lists
-// touches an item of that kind with the same text.
-export function stillStaged(staged: StagedSuggestion[], kind: SuggestionKind, keywords: EditableKeywordConfig): StagedSuggestion[] {
+// stillStaged drops staged entries whose phrases are no longer in the draft,
+// which happens when a phrase is removed from the list on the configuration
+// tab: the suggestion is then no longer being accepted. listsOf gives the
+// draft lists of each staging list, undefined while they are unknown or not
+// the classifier's: an entry staged into those is left out, so nothing done
+// with the staged entries touches an item of another list with the same text.
+export function stillStaged(
+	staged: StagedSuggestion[],
+	listsOf: (list: StagingList) => EditableKeywordConfig | undefined,
+): StagedSuggestion[] {
 	return staged
-		.filter((entry) => entry.kind === kind)
 		.map((entry) => {
-			const list = new Set(keywords[TIER_LIST_KEYS[entry.tier]]);
+			const lists = listsOf(entry.list);
+			const list = new Set(lists ? lists[TIER_LIST_KEYS[entry.tier]] : []);
 			return { ...entry, phrases: entry.phrases.filter((phrase) => list.has(phrase)) };
 		})
 		.filter((entry) => entry.phrases.length > 0);
 }
 
-// A suggestion can be staged into both kinds' lists, once into each, so a
-// staged entry is named by the suggestion and the kind of lists it went to.
-// Staging it again replaces the entry of that kind; unstaging or editing it
-// leaves the entry of the other kind as it is.
+// A suggestion can be staged into more than one list (its phrases while the
+// draft is semantic, its examples while it is a decision model), once into
+// each, so a staged entry is named by the suggestion and the list it went
+// to. Staging it again replaces the entry of that list; unstaging or editing
+// it leaves its entries in other lists as they are.
 
-function isStaged(entry: StagedSuggestion, id: string, kind: SuggestionKind): boolean {
-	return entry.id === id && entry.kind === kind;
+function isStaged(entry: StagedSuggestion, id: string, list: StagingList): boolean {
+	return entry.id === id && entry.list === list;
+}
+
+// stagedEntryFor is the suggestion's entry in the lists the kind stages
+// into: its phrases entry while the draft is semantic, its examples or
+// signals entry while it is a decision model.
+export function stagedEntryFor(staged: StagedSuggestion[], id: string, kind: SuggestionKind): StagedSuggestion | undefined {
+	return staged.find((entry) => entry.id === id && (entry.list === "phrases") === (kind === "phrases"));
 }
 
 // withStaged is staged with entry in place of its suggestion's entry of the
-// same kind.
+// same list.
 export function withStaged(staged: StagedSuggestion[], entry: StagedSuggestion): StagedSuggestion[] {
-	return [...staged.filter((candidate) => !isStaged(candidate, entry.id, entry.kind)), entry];
+	return [...staged.filter((candidate) => !isStaged(candidate, entry.id, entry.list)), entry];
 }
 
-// withoutStaged is staged without the suggestion's entry of that kind.
-export function withoutStaged(staged: StagedSuggestion[], id: string, kind: SuggestionKind): StagedSuggestion[] {
-	return staged.filter((candidate) => !isStaged(candidate, id, kind));
+// withoutStaged is staged without the suggestion's entry of that list.
+export function withoutStaged(staged: StagedSuggestion[], id: string, list: StagingList): StagedSuggestion[] {
+	return staged.filter((candidate) => !isStaged(candidate, id, list));
 }
 
 // withStagedEdit is staged with one phrase of the suggestion's entry of that
-// kind replaced.
-export function withStagedEdit(staged: StagedSuggestion[], id: string, kind: SuggestionKind, from: string, to: string): StagedSuggestion[] {
+// list replaced.
+export function withStagedEdit(staged: StagedSuggestion[], id: string, list: StagingList, from: string, to: string): StagedSuggestion[] {
 	return staged.map((candidate) =>
-		isStaged(candidate, id, kind)
+		isStaged(candidate, id, list)
 			? { ...candidate, phrases: candidate.phrases.map((phrase) => (phrase === from ? to : phrase)) }
 			: candidate,
 	);
@@ -266,7 +336,15 @@ export function filterSuggestions(suggestions: Suggestion[], { query, category }
 
 // categoryCounts counts suggestions per category, for the filter menu.
 export function categoryCounts(suggestions: Suggestion[], hidden: Set<string>): Record<SuggestionCategory | "all", number> {
-	const counts: Record<SuggestionCategory | "all", number> = { all: 0, uncovered: 0, weak: 0, misrouted: 0, mixed: 0, template: 0 };
+	const counts: Record<SuggestionCategory | "all", number> = {
+		all: 0,
+		uncovered: 0,
+		weak: 0,
+		misrouted: 0,
+		mixed: 0,
+		template: 0,
+		signal: 0,
+	};
 	for (const suggestion of suggestions) {
 		if (hidden.has(suggestion.id)) continue;
 		counts.all += 1;
@@ -332,6 +410,8 @@ export function runProgress(run: Pick<SuggestionRun, "status" | "stage" | "clust
 			return 0.2;
 		case "suggesting":
 			return 0.3 + (run.clusters_asked > 0 ? 0.6 * Math.min(1, run.clusters_done / run.clusters_asked) : 0);
+		case "signals":
+			return 0.92;
 		case "saving":
 			return 0.95;
 		default:
