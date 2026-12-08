@@ -3,6 +3,7 @@ import { KnownProvidersNames } from "@/lib/constants/logs";
 import { MCP_AWS_SIGV4_SERVICES, MCP_MAX_PROTOCOL_VERSIONS } from "@/lib/constants/mcp";
 import i18n from "@/lib/i18n";
 import { msg } from "@/lib/i18n/validationMessage";
+import type { GradingStyle } from "@/lib/types/evals";
 import { JOB_ID_PLACEHOLDER } from "@/lib/types/relays";
 import { isRedacted } from "@/lib/utils/validation";
 import { z } from "zod";
@@ -3363,3 +3364,39 @@ export const modelRouterSheetSchema = modelRouterIdentitySchema
 	});
 
 export type ModelRouterSheetFormSchema = z.infer<typeof modelRouterSheetSchema>;
+// Test runs.
+
+// The longest run name the evals API accepts.
+export const MAX_RUN_NAME_LENGTH = 255;
+
+// Renaming a run: a name, trimmed, as the evals API requires it.
+export const renameRunSchema = z.object({
+	name: z
+		.string()
+		.trim()
+		.min(1, msg("validation.nameIsRequired"))
+		.max(MAX_RUN_NAME_LENGTH, msg("validation.nameMustBe255CharactersOrFewer")),
+});
+
+export type RenameRunFormValues = z.infer<typeof renameRunSchema>;
+
+// A reviewer's score for a human evaluator. The score is typed as text; a number or scale evaluator
+// takes only a number, and any other style takes the text as it is (a choice may look like a number).
+export function reviewScoreSchema(style?: GradingStyle) {
+	const numeric = style === "number" || style === "scale";
+	return z.object({
+		score: z
+			.string()
+			.trim()
+			.min(1, msg("validation.scoreIsRequired"))
+			.refine((value) => !numeric || value === "" || Number.isFinite(Number(value)), msg("validation.scoreMustBeANumber"))
+			// Text that reads as a number past what a double holds would be sent as null.
+			.refine(
+				(value) => style === "multiselect" || Number.isNaN(Number(value)) || Number.isFinite(Number(value)),
+				msg("validation.scoreMustBeANumber"),
+			),
+		note: z.string(),
+	});
+}
+
+export type ReviewScoreFormValues = z.infer<ReturnType<typeof reviewScoreSchema>>;
