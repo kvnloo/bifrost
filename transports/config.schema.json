@@ -1054,6 +1054,9 @@
         "kimchi": {
           "$ref": "#/$defs/provider"
         },
+        "alchemy": {
+          "$ref": "#/$defs/provider"
+        },
         "cloudflare": {
           "$ref": "#/$defs/provider_with_cloudflare_config"
         },
