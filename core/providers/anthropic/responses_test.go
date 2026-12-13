@@ -396,6 +396,72 @@ func TestToAnthropicResponsesRequest_StructuredOutput_NativeOutputConfig_Anthrop
 	}
 }
 
+// TestBuildAnthropicResponsesRequestBody_VertexNativeStructuredOutput is the Responses counterpart.
+// Claude rejects citations alongside native structured outputs, so an opted-in Vertex request whose
+// documents enable citations keeps the synthetic tool, while Anthropic direct drops the schema as before.
+func TestBuildAnthropicResponsesRequestBody_VertexNativeStructuredOutput(t *testing.T) {
+	cited := schemas.ResponsesMessage{
+		Role: schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentBlocks: []schemas.ResponsesMessageContentBlock{{
+			Type:                                  schemas.ResponsesInputMessageContentBlockTypeFile,
+			ResponsesInputMessageContentBlockFile: &schemas.ResponsesInputMessageContentBlockFile{FileData: schemas.Ptr("Budget: $4.2M."), Filename: schemas.Ptr("budget.txt"), FileType: schemas.Ptr("text/plain")},
+			Citations:                             &schemas.Citations{Enabled: new(true)},
+		}}},
+	}
+	plain := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("Hello")},
+	}
+	prefill := schemas.ResponsesMessage{
+		Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleAssistant),
+		Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("{")},
+	}
+	for _, tc := range []struct {
+		name      string
+		provider  schemas.ModelProvider
+		model     string
+		optIn     bool
+		input     []schemas.ResponsesMessage
+		noPrefill bool
+		forceTool bool
+		want      string
+	}{
+		{name: "vertex opt-in", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain}, want: "native"},
+		{name: "vertex opt-in with citations keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{cited}, want: "tool"},
+		{name: "vertex opt-in on opus 4.1 keeps the tool", provider: schemas.Vertex, model: "claude-opus-4-1", optIn: true, input: []schemas.ResponsesMessage{plain}, want: "tool"},
+		{name: "vertex opt-in with an assistant prefill keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-4-5", optIn: true, input: []schemas.ResponsesMessage{plain, prefill}, want: "tool"},
+		{name: "vertex opt-in with a prefill the model trims goes native", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain, prefill}, noPrefill: true, want: "native"},
+		{name: "vertex opt-in re-send after a schema rejection keeps the tool", provider: schemas.Vertex, model: "claude-sonnet-5-5", optIn: true, input: []schemas.ResponsesMessage{plain}, forceTool: true, want: "tool"},
+		{name: "vertex without the opt-in", provider: schemas.Vertex, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{plain}, want: "tool"},
+		{name: "vertex without the opt-in with citations", provider: schemas.Vertex, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{cited}, want: "tool"},
+		{name: "anthropic", provider: schemas.Anthropic, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{plain}, want: "native"},
+		{name: "anthropic with citations drops the schema", provider: schemas.Anthropic, model: "claude-sonnet-5-5", input: []schemas.ResponsesMessage{cited}, want: "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &schemas.BifrostResponsesRequest{
+				Provider: tc.provider,
+				Model:    tc.model,
+				Input:    tc.input,
+				Params:   &schemas.ResponsesParameters{Text: makeResponsesTextFormat("my_schema")},
+			}
+			ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+			if tc.noPrefill {
+				ctx.SetValue(schemas.BifrostContextKeySupportsAssistantPrefill, false)
+			}
+			if tc.forceTool {
+				ctx.SetValue(schemas.BifrostContextKeyStructuredOutputGrammarRetry, schemas.StructuredOutputForceTool)
+			}
+			body, bifrostErr := BuildAnthropicResponsesRequestBody(ctx, req, AnthropicRequestBuildConfig{
+				Provider: tc.provider, Model: tc.model, NativeStructuredOutput: tc.optIn,
+			})
+			if bifrostErr != nil {
+				t.Fatalf("build failed: %s", bifrostErr.GetErrorString())
+			}
+			requireStructuredOutputShape(t, body, "bf_so_my_schema", tc.want)
+		})
+	}
+}
+
 // makeContextManagementReq builds a minimal BifrostResponsesRequest for the
 // ContextManagement conversion tests below.
 func makeContextManagementReq(params *schemas.ResponsesParameters) *schemas.BifrostResponsesRequest {

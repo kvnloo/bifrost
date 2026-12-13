@@ -626,6 +626,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{safeguardsClassifierMigrationID}, run: migrateSafeguardsClassifierColumns},
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
 	{IDs: []string{"add_regional_processing_uplift_columns"}, run: migrationAddRegionalProcessingUpliftColumns},
+	{IDs: []string{"add_vertex_use_native_structured_output_column"}, run: migrationAddVertexUseNativeStructuredOutputColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18360,6 +18361,32 @@ func migrationAddMCPClientDescriptionColumn(ctx context.Context, db *gorm.DB, lo
 				return fmt.Errorf("drop description column from config_mcp_clients: %w", err)
 			}
 			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
+	}
+	return nil
+}
+
+// migrationAddVertexUseNativeStructuredOutputColumn adds the vertex_use_native_structured_output column to the key table.
+// Existing keys default to false (NULL), so Claude response formats keep going out as the synthetic tool.
+func migrationAddVertexUseNativeStructuredOutputColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_vertex_use_native_structured_output_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := setMigrationLockTimeout(tx); err != nil {
+				return err
+			}
+			return addColumnIfNotExists(tx, logger, &tables.TableKey{}, "vertex_use_native_structured_output")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			return dropColumnIfExists(tx, logger, &tables.TableKey{}, "vertex_use_native_structured_output")
 		},
 	}})
 	if err := m.Migrate(); err != nil {

@@ -1943,6 +1943,25 @@ func DefaultSupportsNativeEffort(model string) bool {
 	return false
 }
 
+// DefaultSupportsNativeStructuredOutput is the name-based fallback for
+// ModelCaps.SupportsNativeStructuredOutput: Claude 4.5 and later, the models Vertex serves
+// output_config.format for.
+//
+// Source: https://docs.cloud.google.com/gemini/platform/models/partner-models/claude/structured-outputs
+func DefaultSupportsNativeStructuredOutput(model string) bool {
+	m := strings.ToLower(model)
+	return strings.Contains(m, "4-5") || strings.Contains(m, "4.5") || strings.Contains(m, "4-6") || strings.Contains(m, "4.6") ||
+		IsOpus47Plus(m) || IsSonnet5Plus(m) || IsHaiku5Plus(m) || IsFableFamily(m)
+}
+
+// useNativeStructuredOutput reports whether an opted-in request can carry its schema as
+// output_config.format: the model supports it, the turn is not an assistant prefill (Claude rejects
+// prefill beside an output format), and core is not re-sending after a schema rejection.
+func useNativeStructuredOutput(ctx *schemas.BifrostContext, caps schemas.ModelCaps, model string, prefill bool) bool {
+	return !prefill && ctx.Value(schemas.BifrostContextKeyStructuredOutputGrammarRetry) != schemas.StructuredOutputForceTool &&
+		caps.SupportsNativeStructuredOutput(DefaultSupportsNativeStructuredOutput(model))
+}
+
 // appendToSystemContent merges newContent into existing.
 // If existing is nil the new content is returned as-is (preserving ContentStr
 // vs ContentBlocks wire format). When both sides are non-empty both are
@@ -3852,6 +3871,33 @@ func convertChatResponseFormatToTool(ctx *schemas.BifrostContext, params *schema
 		Description: schemas.Ptr(description),
 		InputSchema: schemaParams,
 	}
+}
+
+// responsesInputEndsWithPrefill reports a trailing assistant message the converter keeps as a prefill.
+func responsesInputEndsWithPrefill(ctx *schemas.BifrostContext, input []schemas.ResponsesMessage) bool {
+	if len(input) == 0 || ctx.Value(schemas.BifrostContextKeySupportsAssistantPrefill) == false {
+		return false
+	}
+	role := input[len(input)-1].Role
+	return role != nil && *role == schemas.ResponsesInputMessageRoleAssistant
+}
+
+// responsesInputHasCitations reports whether any input file block enables citations.
+func responsesInputHasCitations(input []schemas.ResponsesMessage) bool {
+	for _, message := range input {
+		if message.Content == nil {
+			continue
+		}
+		for _, block := range message.Content.ContentBlocks {
+			if block.Type == schemas.ResponsesInputMessageContentBlockTypeFile &&
+				block.Citations != nil &&
+				block.Citations.Enabled != nil &&
+				*block.Citations.Enabled {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // convertResponsesTextFormatToTool converts a text config to an Anthropic tool for structured output

@@ -49,6 +49,8 @@ type AnthropicRequestBuildConfig struct {
 	// on Responses-API paths (the chat API doesn't carry ResponsesTool types).
 	ValidateTools bool
 
+	NativeStructuredOutput bool // send response formats as output_config.format where the provider otherwise gets the bf_so_* tool
+
 	// BetaHeaderOverrides / ProviderExtraHeaders feed into the body-side
 	// anthropic_beta injection when the provider's defaults set
 	// InjectBetaHeadersIntoBody = true (Bedrock InvokeModel only). Both come from the
@@ -386,7 +388,7 @@ func BuildAnthropicResponsesRequestBody(ctx *schemas.BifrostContext, request *sc
 		}
 
 		ct, ch := providerUtils.StartPhaseSpan(ctx, "convertor")
-		reqBody, convErr := ToAnthropicResponsesRequest(ctx, request)
+		reqBody, convErr := toAnthropicResponsesRequest(ctx, request, cfg.NativeStructuredOutput)
 		if convErr != nil {
 			if ct != nil {
 				ct.EndSpan(ch, schemas.SpanStatusError, convErr.Error())
@@ -747,7 +749,7 @@ func BuildAnthropicChatRequestBody(ctx *schemas.BifrostContext, request *schemas
 		}
 	} else {
 		ct, ch := providerUtils.StartPhaseSpan(ctx, "convertor")
-		reqBody, convErr := ToAnthropicChatRequest(ctx, request)
+		reqBody, convErr := toAnthropicChatRequest(ctx, request, cfg.NativeStructuredOutput)
 		if convErr != nil {
 			if ct != nil {
 				ct.EndSpan(ch, schemas.SpanStatusError, convErr.Error())
