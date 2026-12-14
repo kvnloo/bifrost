@@ -2460,6 +2460,8 @@ func HandleOpenAIResponsesStreaming(
 		sseReader := providerUtils.GetSSEDataReader(ctx, reader)
 
 		lastChunkTime := startTime
+		var backgroundToolContext *schemas.ResponsesToolContext
+		toolContextRead := false
 
 		for {
 			// If context was cancelled/timed out, let defer handle it
@@ -2520,6 +2522,14 @@ func HandleOpenAIResponsesStreaming(
 				if umErr != nil {
 					logger.Warn("Failed to parse stream response: %v", umErr)
 					continue
+				}
+
+				// A background run keeps its request's tool context, read once, for settlement.
+				if r := response.Response; r != nil && r.Background != nil && *r.Background {
+					if !toolContextRead {
+						backgroundToolContext, toolContextRead = responsesToolContext(jsonBody), true
+					}
+					r.ToolContext = backgroundToolContext
 				}
 
 				if postResponseConverter != nil {
