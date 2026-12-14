@@ -1985,6 +1985,18 @@ func ValidatePerUserDiscovery(config *schemas.MCPClientConfig) error {
 	return nil
 }
 
+// ValidateLastUserCredential reports whether config may have last_user_credential
+// enabled: only per_user_oauth keeps an admin discovery credential a caller's sign-in can stand in for.
+func ValidateLastUserCredential(config *schemas.MCPClientConfig) error {
+	if config == nil || config.LastUserCredential != schemas.MCPLastUserCredentialEnabled {
+		return nil
+	}
+	if config.AuthType != schemas.MCPAuthTypePerUserOauth {
+		return fmt.Errorf("last_user_credential can only be enabled for the per_user_oauth auth type, not '%s', in client '%s'", config.AuthType, config.Name)
+	}
+	return nil
+}
+
 // validateMCPClientConfig validates an MCP client configuration.
 func validateMCPClientConfig(config *schemas.MCPClientConfig) error {
 	if strings.TrimSpace(config.ID) == "" {
@@ -2040,6 +2052,9 @@ func validateMCPClientConfig(config *schemas.MCPClientConfig) error {
 		}
 	}
 	if err := ValidatePerUserDiscovery(config); err != nil {
+		return err
+	}
+	if err := ValidateLastUserCredential(config); err != nil {
 		return err
 	}
 	if config.AuthType == schemas.MCPAuthTypeClientCredentials {

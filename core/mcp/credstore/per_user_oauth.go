@@ -117,6 +117,13 @@ func (r *perUserOAuthResolver) AdminConnectionHeaders(ctx context.Context, confi
 		return nil, fmt.Errorf("per-user OAuth client %q has no linked oauth config", config.Name)
 	}
 	accessToken, err := r.provider.GetAdminAccessToken(ctx, config.ID)
+	// last_user_credential: a dead or absent admin credential is stood in for
+	// by the caller who signed in most recently. The provider applies the global setting.
+	if err != nil && config.LastUserCredential != schemas.MCPLastUserCredentialDisabled && (errors.Is(err, schemas.ErrOAuth2TokenExpired) || errors.Is(err, schemas.ErrOAuth2TokenNotFound)) {
+		if userToken, userErr := r.provider.GetLastUserAccessToken(ctx, config.ID, config.LastUserCredential); userErr == nil {
+			accessToken, err = userToken, nil
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get admin access token for MCP server %s: %w", config.Name, err)
 	}

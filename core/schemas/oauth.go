@@ -18,6 +18,12 @@ type OAuth2Provider interface {
 	// every retained admin credential carries.
 	GetAdminAccessToken(ctx context.Context, mcpClientID string) (string, error)
 
+	// GetLastUserAccessToken resolves the token of the caller who signed in to
+	// the MCP client most recently, for a client whose admin credential is
+	// dead. ErrOAuth2TokenNotFound when mode, or the global setting it
+	// inherits, is off, and when no caller holds a usable token.
+	GetLastUserAccessToken(ctx context.Context, mcpClientID string, mode MCPLastUserCredential) (string, error)
+
 	// ValidateToken checks if the token is still valid
 	ValidateToken(ctx context.Context, oauthConfigID string) (bool, error)
 

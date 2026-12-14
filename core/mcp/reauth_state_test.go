@@ -225,3 +225,16 @@ func TestSetState_StillPreservesDisabled(t *testing.T) {
 	m.mu.RUnlock()
 	assert.Equal(t, schemas.MCPConnectionStateDisabled, state)
 }
+
+// TestValidateLastUserCredential pins which auth types accept the setting enabled.
+func TestValidateLastUserCredential(t *testing.T) {
+	enabled := schemas.MCPLastUserCredentialEnabled
+	assert.NoError(t, ValidateLastUserCredential(&schemas.MCPClientConfig{Name: "c", AuthType: schemas.MCPAuthTypePerUserOauth, LastUserCredential: enabled}))
+	for _, authType := range []schemas.MCPAuthType{schemas.MCPAuthTypeNone, schemas.MCPAuthTypeOauth, schemas.MCPAuthTypeHeaders, schemas.MCPAuthTypePerUserHeaders, schemas.MCPAuthTypeTokenExchange, schemas.MCPAuthTypeClientCredentials, schemas.MCPAuthTypeAWSSigV4} {
+		err := ValidateLastUserCredential(&schemas.MCPClientConfig{Name: "c", AuthType: authType, LastUserCredential: enabled})
+		require.Error(t, err, authType)
+		assert.Contains(t, err.Error(), "last_user_credential")
+		assert.NoError(t, ValidateLastUserCredential(&schemas.MCPClientConfig{Name: "c", AuthType: authType, LastUserCredential: schemas.MCPLastUserCredentialDisabled}), authType)
+		assert.NoError(t, ValidateLastUserCredential(&schemas.MCPClientConfig{Name: "c", AuthType: authType}), authType)
+	}
+}

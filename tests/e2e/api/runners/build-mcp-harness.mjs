@@ -4761,6 +4761,50 @@ const AUTH61 = folder("AUTH-61 A per-user OAuth client whose admin credential is
   restoreConfig("AUTH-61"),
 ]);
 
+// standIn asserts the caller sign-in the client list names as refreshing the tool list: mode ("session"), or null for none.
+const standIn = (mode) => A.custom(mode ? `last_user_credential_in_use names a ${mode} sign-in with a used_at` : "no last_user_credential_in_use", [
+  "var u = pm.response.json().clients[0].last_user_credential_in_use;",
+  ...(mode ? ["pm.expect(u, 'body: ' + pm.response.text()).to.be.an('object');", `pm.expect(u.auth_mode, 'body: ' + pm.response.text()).to.equal(${lit(mode)});`, "pm.expect(u.used_at, 'body: ' + pm.response.text()).to.be.a('string').and.not.empty;"] : ["pm.expect(u, 'body: ' + pm.response.text()).to.not.exist;"]),
+]);
+const setLastUserCredential = (id, clientId, v, why = "") => request(id, `set last_user_credential ${v}${why}`, "PUT", `/api/mcp/client/${clientId}`, { body: { last_user_credential: v }, asserts: [A.status(200)] });
+const refreshTools = (id, clientId, title, asserts, opts = {}) => request(id, title, "POST", `/api/mcp/client/${clientId}/refresh-tools`, { ...opts, asserts });
+
+const AUTH71 = folder("AUTH-71 A caller's sign-in refreshes a per-user OAuth client's tools while its admin credential is dead", `Setup: ${PU_TEXT(false)}, mcp_last_user_credential true; ${PU_SERVER_TEXT("auth71", " whose authorization server issues 3s access tokens")}, verified as admin, last_user_credential left at inherit; auth71-sess1 completes as alice and makes one call. Then the authorization server revokes the admin's grant, and a refresh-tools that follows a revoke waits 4s first so it finds the admin token expired. After the admin reauthorizes, the grant is revoked once more with the setting disabled, so the stored stand-in record can be read.`, [
+  readConfig("AUTH-71"),
+  putConfig("AUTH-71", `setup: ${PU_TEXT(false)}, mcp_last_user_credential true`, ["cc.mcp_oauth_private_allowlist = ['127.0.0.1'];", "cc.mcp_enable_temp_token_auth = false;", "cc.mcp_last_user_credential = true;"], [A.status(200)]),
+  ...puConnect("AUTH-71", "auth71", { access_ttl: "3s" }),
+  ...puSignIns("AUTH-71", "auth71", [["1", "alice"]]),
+  mockPost("AUTH-71", "auth71", "oauth/revoke", "setup: revoke the admin's grant", { identity: "admin" }),
+  refreshTools("AUTH-71", "auth71-u", "refresh-tools, 4s later, discovers with alice's sign-in", [A.status(200), A.jsonEquals("tool_count", 2)], { pre: ["setTimeout(function () {}, 4000);"] }),
+  getClient("AUTH-71", "auth71-u", "the admin credential needs reauth, and the list names alice's session as the one in use", [credStatus("needs_reauth"), standIn("session")]),
+  mockGet("AUTH-71", "auth71", "the admin's refresh was refused and alice's was granted", [A.custom("a refused refresh_token request and a 200 one for alice", [
+    "var r = pm.response.json().oauth.log.filter(function (e) { return e.grant_type === 'refresh_token'; });",
+    "pm.expect(r.filter(function (e) { return e.status === 400 && e.error === 'invalid_grant'; }).length, 'log: ' + JSON.stringify(r)).to.be.at.least(1);",
+    "pm.expect(r.filter(function (e) { return e.status === 200 && e.identity === 'alice'; }).length, 'log: ' + JSON.stringify(r)).to.be.at.least(1);",
+    "pm.expect(r.filter(function (e) { return e.status === 200 && e.identity === 'admin'; }).length, 'log: ' + JSON.stringify(r)).to.equal(0);",
+  ])]),
+  execTool("AUTH-71", "execute as auth71-sess1 still runs as alice", "auth71-echo_tool", [A.status(200)], { session: "auth71-sess1" }),
+  setLastUserCredential("AUTH-71", "auth71-u", "disabled"),
+  getClient("AUTH-71", "auth71-u", "disabled for this client overrides the global setting: needs_reauth, nobody named", [clientState("needs_reauth"), credStatus("needs_reauth"), standIn(null)]),
+  refreshTools("AUTH-71", "auth71-u", "refresh-tools is refused while disabled", [A.status(500), A.msgContains("Failed to refresh MCP client tools")]),
+  setLastUserCredential("AUTH-71", "auth71-u", "inherit"),
+  keepAuthorize("AUTH-71", "reauthorize", "auth71-u", "reauthorize", "auth71"),
+  consentAs("AUTH-71", "consent as admin", "auth71", "admin"),
+  followCallback("AUTH-71", "follow the callback", "auth71", callbackSuccess()),
+  completeOAuth("AUTH-71", "complete", "auth71", [A.status(200)]),
+  getClient("AUTH-71", "auth71-u", "the admin credential is active again and nobody stands in for it", [clientState("healthy"), credStatus("active"), standIn(null)]),
+  refreshTools("AUTH-71", "auth71-u", "refresh-tools runs on the admin credential", [A.status(200), A.jsonEquals("tool_count", 2)]),
+  // The list reads the stand-in record only while the admin credential needs reauth, so the admin's grant is
+  // revoked again with the setting disabled (nothing is recorded), and the record is read once it is enabled.
+  setLastUserCredential("AUTH-71", "auth71-u", "disabled", " before the admin's grant is revoked again"),
+  mockPost("AUTH-71", "auth71", "oauth/revoke", "setup: revoke the admin's new grant", { identity: "admin" }),
+  refreshTools("AUTH-71", "auth71-u", "refresh-tools, 4s later, fails without using a caller's sign-in", [A.status(500), A.msgContains("Failed to refresh MCP client tools")], { pre: ["setTimeout(function () {}, 4000);"] }),
+  setLastUserCredential("AUTH-71", "auth71-u", "enabled", " to read the stored record"),
+  getClient("AUTH-71", "auth71-u", "reinstalling the admin credential cleared the record: alice's earlier stand-in is not named", [clientState("needs_reauth"), credStatus("needs_reauth"), standIn(null)]),
+  deleteClient("AUTH-71", "auth71-u"),
+  restoreConfig("AUTH-71"),
+]);
+
 const AUTH62 = folder("AUTH-62 Per-call OAuth client: grant revoked, then reauthorized", `Setup: ${ALLOWLIST_TEXT}; fleet server auth62 (echo_tool, add_tool) as an OAuth protected resource with dynamic registration; an OAuth client on it, per call, connected as id1, which makes one call; then the authorization server revokes the grant, so the next refresh gets invalid_grant.`, [
   ...allowlistOn("AUTH-62"),
   ...asServer("AUTH-62", "auth62"),
@@ -14557,7 +14601,7 @@ const collection = {
   ],
   item: [
     section("ADM Client admin", "Client admin tests.", [ADM01, ADM02, ADM03, ADM04, ADM05, ADM06, ADM07, ADM08, ADM10, ADM11, ADM12, ADM13, ADM14, ADM15, ADM16, ADM17, ADM18, ADM19, ADM20, ADM21, ADM22, ADM23, ADM24, ADM25, ADM26, ADM27, ADM28, ADM29, ADM30, ADM31, ADM32, ADM33, ADM34, ADM35, ADM37, ADM38, ADM39, ADM40, ADM41, ADM42, ADM43, ADM45, ADM46, ADM47, ADM50, ADM51, ADM52, ADM53, ADM54, ADM55, ADM56, ADM57, ADM58, ADM59, ADM60, ADM61, ADM62, ADM63, ADM65, ADM66, ADM67, ADM68, ADM69, ADM70, ADM71, ADM72, ADM73, ADM74, ADM75, ADM76, ADM77, ADM78, ADM80, ADM81, ADM82, ADM83, ADM84, ADM85, ADM86, ADM87, ADM88, ADM89, ADM90, ADM94]),
-    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70]),
+    section("AUTH Upstream auth", "Upstream auth tests.", [AUTH01, AUTH02, AUTH03, AUTH04, AUTH05, AUTH06, AUTH07, AUTH08, AUTH09, AUTH10, AUTH11, AUTH12, AUTH13, AUTH14, AUTH15, AUTH16, AUTH17, AUTH18, AUTH19, AUTH20, AUTH21, AUTH23, AUTH24, AUTH25, AUTH27, AUTH28, AUTH29, AUTH30, AUTH31, AUTH32, AUTH33, AUTH34, AUTH35, AUTH36, AUTH37, AUTH38, AUTH39, AUTH40, AUTH41, AUTH42, AUTH43, AUTH44, AUTH45, AUTH47, AUTH48, AUTH49, AUTH50, AUTH51, AUTH52, AUTH53, AUTH54, AUTH55, AUTH56, AUTH57, AUTH58, AUTH59, AUTH60, AUTH61, AUTH62, AUTH63, AUTH64, AUTH65, AUTH66, AUTH67, AUTH68, AUTH69, AUTH70, AUTH71]),
     section("CONN Connection types", "Connection type tests.", [CONN01, CONN02, CONN03, CONN04, CONN05, CONN06, CONN07, CONN08, CONN09, CONN10, CONN11, CONN12, CONN17, CONN18, CONN19, CONN20, CONN21, CONN22, GO18, CONN23, CONN24, CONN25, CONN27, CONN28, CONN29, GO34, GO36]),
     section("EP Bifrost MCP endpoint", "Bifrost MCP endpoint tests.", [EP01, EP02, EP03, EP04, EP05, EP06, EP07, EP08, EP09, EP11, EP12, EP13, EP14, EP15, EP16, EP17, EP18, EP19, EP20, EP21, EP22, EP23, EP24, EP25, EP26, EP27, EP28, EP29, EP30, EP31, EP32, EP33, EP34, EP35, EP36, EP37, EP38, EP39, EP40, EP41, EP42, EP43, EP44, EP45, EP46, EP47, EP48, EP49, EP50, EP51, EP52, EP53, EP54, EP55, EP56, EP57, EP58, EP59, EP60, EP61, EP62, EP63, EP64, EP65, EP66, EP67, EP68, EP69, EP70, EP71, EP72, EP73, EP74, EP75, EP76, EP77, EP78, EP79, EP80, EP81, EP82, EP83, EP84, EP85, EP86, EP87, EP88, EP89, GO01, GO02, GO03, GO06, GO07, GO08, GO09, GO10, GO11, GO12, GO13, GO14, GO33, GO35]),
     section("OAS Bifrost OAuth server", "Bifrost OAuth server tests.", [OAS01, OAS02, OAS03, OAS05, OAS06, OAS07, OAS08, OAS09, OAS10, OAS11, OAS12, OAS13, OAS14, OAS15, OAS16, OAS17, OAS18, OAS19, OAS20, OAS21, OAS23, OAS25, OAS27, OAS28, OAS29, OAS30, OAS31, OAS32, OAS33, OAS34, OAS35, OAS36, OAS38, OAS39, OAS40, OAS42, OAS43, OAS44, OAS45, OAS46, OAS47]),

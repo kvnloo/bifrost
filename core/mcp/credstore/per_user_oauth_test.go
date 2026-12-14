@@ -3,6 +3,7 @@ package credstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -19,6 +20,10 @@ type fakeOAuth2Provider struct {
 
 	adminAccessToken    string
 	adminAccessTokenErr error
+
+	lastUserToken string
+	lastUserCalls int
+	globalOn      bool // the global last_user_credential setting the provider applies
 }
 
 func (f *fakeOAuth2Provider) GetAccessToken(ctx context.Context, oauthConfigID string) (string, error) {
@@ -70,6 +75,14 @@ func (f *fakeOAuth2Provider) TokenExchangeAvailable() bool { return false }
 
 func (f *fakeOAuth2Provider) GetExchangedAccessToken(ctx *schemas.BifrostContext, config *schemas.MCPClientConfig) (string, error) {
 	return "", errors.New("not implemented")
+}
+
+func (f *fakeOAuth2Provider) GetLastUserAccessToken(ctx context.Context, mcpClientID string, mode schemas.MCPLastUserCredential) (string, error) {
+	f.lastUserCalls++
+	if f.lastUserToken == "" || !mode.On(f.globalOn) {
+		return "", schemas.ErrOAuth2TokenNotFound
+	}
+	return f.lastUserToken, nil
 }
 
 func newTestOAuthContext() *schemas.BifrostContext {
@@ -187,6 +200,75 @@ func TestPerUserOAuthResolverAdminConnectionHeaders(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "no linked oauth config") {
 			t.Errorf("error = %q, expected to mention the missing linked oauth config", err.Error())
+		}
+	})
+
+	// last_user_credential: a dead or absent admin credential is stood in for
+	// by the last caller's sign-in, and only then.
+	t.Run("last_user_credential stands in for a dead admin credential", func(t *testing.T) {
+		for name, adminErr := range map[string]error{
+			"dead":   fmt.Errorf("oauth token is not active: %w", schemas.ErrOAuth2TokenExpired),
+			"absent": fmt.Errorf("no admin token retained: %w", schemas.ErrOAuth2TokenNotFound),
+		} {
+			for _, tc := range []struct {
+				mode     schemas.MCPLastUserCredential
+				globalOn bool
+			}{
+				{schemas.MCPLastUserCredentialEnabled, false},
+				{schemas.MCPLastUserCredentialInherit, true},
+			} {
+				config := *baseConfig
+				config.LastUserCredential = tc.mode
+				provider := &fakeOAuth2Provider{adminAccessTokenErr: adminErr, lastUserToken: "last-user-token", globalOn: tc.globalOn}
+				headers, err := (&perUserOAuthResolver{provider: provider}).AdminConnectionHeaders(context.Background(), &config)
+				if err != nil {
+					t.Fatalf("%s/%s: unexpected error: %v", name, tc.mode, err)
+				}
+				if got, want := headers.Get("Authorization"), "Bearer last-user-token"; got != want {
+					t.Errorf("%s/%s: Authorization = %q, want %q", name, tc.mode, got, want)
+				}
+			}
+		}
+	})
+
+	t.Run("last_user_credential leaves a working admin credential and other failures alone", func(t *testing.T) {
+		dead := fmt.Errorf("oauth token is not active: %w", schemas.ErrOAuth2TokenExpired)
+		transient := errors.New("admin token store unavailable")
+		enabled, disabled, inherit := schemas.MCPLastUserCredentialEnabled, schemas.MCPLastUserCredentialDisabled, schemas.MCPLastUserCredentialInherit
+		cases := []struct {
+			name      string
+			mode      schemas.MCPLastUserCredential
+			provider  *fakeOAuth2Provider
+			wantErr   error
+			want      string
+			wantCalls int // reads of the last sign-in
+		}{
+			{"working admin credential is used", enabled, &fakeOAuth2Provider{adminAccessToken: "admin-token", lastUserToken: "last-user-token"}, nil, "Bearer admin-token", 0},
+			{"disabled keeps the dead-credential error", disabled, &fakeOAuth2Provider{adminAccessTokenErr: dead, lastUserToken: "last-user-token", globalOn: true}, dead, "", 0},
+			{"inherit with the global setting off keeps the dead-credential error", inherit, &fakeOAuth2Provider{adminAccessTokenErr: dead, lastUserToken: "last-user-token"}, dead, "", 1},
+			{"a transient failure is not papered over", enabled, &fakeOAuth2Provider{adminAccessTokenErr: transient, lastUserToken: "last-user-token"}, transient, "", 0},
+			{"no caller signed in keeps the dead-credential error", enabled, &fakeOAuth2Provider{adminAccessTokenErr: dead}, dead, "", 1},
+		}
+		for _, tc := range cases {
+			config := *baseConfig
+			config.LastUserCredential = tc.mode
+			headers, err := (&perUserOAuthResolver{provider: tc.provider}).AdminConnectionHeaders(context.Background(), &config)
+			if tc.provider.lastUserCalls != tc.wantCalls {
+				t.Errorf("%s: the last sign-in was read %d times, want %d", tc.name, tc.provider.lastUserCalls, tc.wantCalls)
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Errorf("%s: err = %v, want it to wrap %v", tc.name, err, tc.wantErr)
+				}
+				continue
+			}
+			if err != nil {
+				t.Errorf("%s: unexpected error: %v", tc.name, err)
+				continue
+			}
+			if got := headers.Get("Authorization"); got != tc.want {
+				t.Errorf("%s: Authorization = %q, want %q", tc.name, got, tc.want)
+			}
 		}
 	})
 

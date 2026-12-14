@@ -1365,6 +1365,9 @@ type MCPClientConfig struct {
 	// config.json entry that omits it can keep the stored value.
 	PerUserDiscovery *bool `json:"per_user_discovery,omitempty"`
 
+	// LastUserCredential lets a caller's sign-in stand in for a dead admin discovery credential (per_user_oauth); empty inherits the global setting.
+	LastUserCredential MCPLastUserCredential `json:"last_user_credential"`
+
 	PendingVerification bool `json:"-"` // Server-set: the client still needs its one-time admin sign-in or verification
 
 	// Discovered tools for per-user OAuth clients (persisted so they survive restart)
@@ -1478,6 +1481,62 @@ const (
 	MCPServerTypeOnSlugEnabled  MCPServerTypeOnSlug = "enabled"
 	MCPServerTypeOnSlugDisabled MCPServerTypeOnSlug = "disabled"
 )
+
+// MCPLastUserCredential is a client's last_user_credential setting. The empty value inherits the
+// global mcp_last_user_credential and is written as "inherit" on the wire.
+type MCPLastUserCredential string
+
+const (
+	MCPLastUserCredentialInherit  MCPLastUserCredential = ""
+	MCPLastUserCredentialEnabled  MCPLastUserCredential = "enabled"
+	MCPLastUserCredentialDisabled MCPLastUserCredential = "disabled"
+)
+
+// ParseMCPLastUserCredential converts a last_user_credential wire value, refusing an unknown one.
+func ParseMCPLastUserCredential(value string) (MCPLastUserCredential, error) {
+	switch mode := MCPLastUserCredential(value); mode {
+	case mcpServerTypeOnSlugInheritWire:
+		return MCPLastUserCredentialInherit, nil
+	case MCPLastUserCredentialEnabled, MCPLastUserCredentialDisabled:
+		return mode, nil
+	}
+	return MCPLastUserCredentialInherit, fmt.Errorf("invalid last_user_credential %q: must be one of %q, %q, %q", value, mcpServerTypeOnSlugInheritWire, MCPLastUserCredentialEnabled, MCPLastUserCredentialDisabled)
+}
+
+// String returns the wire value.
+func (m MCPLastUserCredential) String() string {
+	if m == MCPLastUserCredentialInherit {
+		return mcpServerTypeOnSlugInheritWire
+	}
+	return string(m)
+}
+
+// On reports whether the setting is on for a client, given the global setting it inherits.
+func (m MCPLastUserCredential) On(global bool) bool {
+	if m == MCPLastUserCredentialInherit {
+		return global
+	}
+	return m == MCPLastUserCredentialEnabled
+}
+
+// MarshalJSON writes the wire value.
+func (m MCPLastUserCredential) MarshalJSON() ([]byte, error) {
+	return json.Marshal(m.String())
+}
+
+// UnmarshalJSON reads a wire value, refusing an unknown one.
+func (m *MCPLastUserCredential) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return fmt.Errorf("invalid last_user_credential: %w", err)
+	}
+	mode, err := ParseMCPLastUserCredential(value)
+	if err != nil {
+		return err
+	}
+	*m = mode
+	return nil
+}
 
 // mcpServerTypeOnSlugInheritWire is the wire value of MCPServerTypeOnSlugInherit.
 const mcpServerTypeOnSlugInheritWire = "inherit"

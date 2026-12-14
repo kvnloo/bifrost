@@ -2318,6 +2318,9 @@ func (m *MCPManager) UpdateClient(id string, updatedConfig *schemas.MCPClientCon
 		if err := ValidatePerUserDiscovery(&schemas.MCPClientConfig{Name: updatedConfig.Name, AuthType: oldAuthType, ConnectionType: client.ExecutionConfig.ConnectionType, PerUserDiscovery: perUserDiscovery}); err != nil {
 			return fmt.Errorf("invalid MCP client configuration: %w", err)
 		}
+		if err := ValidateLastUserCredential(&schemas.MCPClientConfig{Name: updatedConfig.Name, AuthType: oldAuthType, LastUserCredential: updatedConfig.LastUserCredential}); err != nil {
+			return fmt.Errorf("invalid MCP client configuration: %w", err)
+		}
 		wasPerUserDiscovery := perUserDiscoveryOn(client.ExecutionConfig)
 		perUserDiscoveryChanged = wasPerUserDiscovery != (perUserDiscovery != nil && *perUserDiscovery)
 		pendingVerification := client.ExecutionConfig.PendingVerification
@@ -2385,6 +2388,7 @@ func (m *MCPManager) UpdateClient(id string, updatedConfig *schemas.MCPClientCon
 			Description:            updatedConfig.Description,
 			IsCodeModeClient:       updatedConfig.IsCodeModeClient,
 			ServerTypeOnSlug:       updatedConfig.ServerTypeOnSlug,
+			LastUserCredential:     updatedConfig.LastUserCredential,
 			Headers:                maps.Clone(updatedConfig.Headers),
 			ToolsToExecute:         slices.Clone(updatedConfig.ToolsToExecute),
 			ToolsToAutoExecute:     slices.Clone(updatedConfig.ToolsToAutoExecute),

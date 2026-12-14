@@ -289,3 +289,55 @@ func TestMCPClientConfigMarshalServerTypeOnSlug(t *testing.T) {
 		}
 	}
 }
+
+// TestMCPClientConfig_LastUserCredentialRoundTrips pins the wire form of
+// last_user_credential: the three values round-trip, an unset one is written
+// and read as "inherit", and an unknown one is refused.
+func TestMCPClientConfig_LastUserCredentialRoundTrips(t *testing.T) {
+	for mode, wire := range map[MCPLastUserCredential]string{
+		MCPLastUserCredentialInherit:  `"last_user_credential":"inherit"`,
+		MCPLastUserCredentialEnabled:  `"last_user_credential":"enabled"`,
+		MCPLastUserCredentialDisabled: `"last_user_credential":"disabled"`,
+	} {
+		raw, err := sonic.Marshal(MCPClientConfig{Name: "notes", AuthType: MCPAuthTypePerUserOauth, LastUserCredential: mode})
+		if err != nil {
+			t.Fatalf("marshal %q: %v", mode, err)
+		}
+		if !strings.Contains(string(raw), wire) {
+			t.Fatalf("expected %s in %s", wire, raw)
+		}
+		var decoded MCPClientConfig
+		if err := sonic.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("unmarshal %q: %v", mode, err)
+		}
+		if decoded.LastUserCredential != mode {
+			t.Fatalf("last_user_credential %q read back as %q", mode, decoded.LastUserCredential)
+		}
+	}
+
+	var omitted MCPClientConfig
+	if err := sonic.Unmarshal([]byte(`{"name":"notes"}`), &omitted); err != nil || omitted.LastUserCredential != MCPLastUserCredentialInherit {
+		t.Fatalf("an omitted last_user_credential must read as inherit: %q, %v", omitted.LastUserCredential, err)
+	}
+	for _, bad := range []string{`{"last_user_credential":"on"}`, `{"last_user_credential":true}`} {
+		if err := sonic.Unmarshal([]byte(bad), &MCPClientConfig{}); err == nil {
+			t.Fatalf("expected %s to be refused", bad)
+		}
+	}
+
+	// On resolves the setting against the global one it inherits.
+	for _, tc := range []struct {
+		mode   MCPLastUserCredential
+		global bool
+		want   bool
+	}{
+		{MCPLastUserCredentialInherit, false, false},
+		{MCPLastUserCredentialInherit, true, true},
+		{MCPLastUserCredentialEnabled, false, true},
+		{MCPLastUserCredentialDisabled, true, false},
+	} {
+		if got := tc.mode.On(tc.global); got != tc.want {
+			t.Errorf("%q.On(%v) = %v, want %v", tc.mode, tc.global, got, tc.want)
+		}
+	}
+}
