@@ -1804,6 +1804,10 @@ func GenerateVirtualKeyHash(vk tables.TableVirtualKey) (string, error) {
 		}
 		hash.Write([]byte(prefix + strings.Join(entries, ",")))
 	}
+	// Only when on, so a key that is not aligned keeps the hash it already has.
+	if vk.CalendarAligned {
+		hash.Write([]byte("calendarAligned:true"))
+	}
 	// Hash ExpiresAt only when set, so rows created before expiry existed keep their hash
 	if vk.ExpiresAt != nil {
 		hash.Write([]byte("expiresAt:" + vk.ExpiresAt.UTC().Format(time.RFC3339Nano)))
@@ -2032,6 +2036,11 @@ func GenerateCustomerHash(c tables.TableCustomer) (string, error) {
 		hash.Write([]byte("accessProfile:" + c.AccessProfile))
 	}
 
+	// Only when on, so a customer that is not aligned keeps the hash it already has.
+	if c.CalendarAligned {
+		hash.Write([]byte("calendarAligned:true"))
+	}
+
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
@@ -2111,6 +2120,11 @@ func GenerateTeamHash(t tables.TableTeam) (string, error) {
 		hash.Write([]byte("accessProfile:" + t.AccessProfile))
 	}
 
+	// Only when on, so a team that is not aligned keeps the hash it already has.
+	if t.CalendarAligned {
+		hash.Write([]byte("calendarAligned:true"))
+	}
+
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
@@ -2136,6 +2150,10 @@ func GenerateModelConfigHash(m tables.TableModelConfig) (string, error) {
 	sort.Strings(sortedBudgetIDs)
 	for _, id := range sortedBudgetIDs {
 		writeHashField(hash, "budget_ids", id)
+	}
+	// Only when on, so a model config that is not aligned keeps the hash it already has.
+	if m.CalendarAligned {
+		writeHashField(hash, "calendar_aligned", "true")
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }

@@ -17521,6 +17521,7 @@ func TestUpdateGovernanceConfigInStore_RejectsSharedGovernanceIDs(t *testing.T) 
 			nil,
 			nil,
 			nil,
+			nil,
 		)
 	}
 
@@ -31535,4 +31536,157 @@ func TestSQLite_SourceOfTruthConfigJSON_VirtualKeyDeleteRollsBackWithTheSync(t *
 	require.NoError(t, config.ConfigStore.DB().Model(&tables.TableBudget{}).Where("id = ?", "budget-of-vk-old").
 		Pluck("current_usage", &usage).Error)
 	assert.EqualValues(t, 7, usage, "the rollback lost the old key's budget usage")
+}
+
+// TestSQLite_CalendarAlignedFromConfigKeepsSpend: config.json turning calendar_aligned on for a stored
+// key, team, customer or model config re-anchors their open windows as the API does, in both modes.
+// A window opened before this month's boundary used to keep its last reset, so the first sweep read
+// it as due and cleared the spend; outside source of truth the flag alone was not applied at all.
+func TestSQLite_CalendarAlignedFromConfigKeepsSpend(t *testing.T) {
+	now := time.Now().UTC()
+	boundary := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	month := "1M"
+	tokenMax := int64(1000)
+	rateLimit := func(id string) tables.TableRateLimit {
+		return tables.TableRateLimit{ID: id, TokenMaxLimit: &tokenMax, TokenResetDuration: &month}
+	}
+	declare := func(aligned bool) configstore.GovernanceConfig {
+		return configstore.GovernanceConfig{
+			RateLimits: []tables.TableRateLimit{rateLimit("vk-rl"), rateLimit("pc-rl"), rateLimit("team-rl"), rateLimit("cust-rl"), rateLimit("mc-rl")},
+			Budgets: []tables.TableBudget{
+				{ID: "team-b", MaxLimit: 100, ResetDuration: month, TeamID: schemas.Ptr("team-1")},
+				{ID: "mc-b", MaxLimit: 100, ResetDuration: month},
+			},
+			Customers: []tables.TableCustomer{{ID: "cust-1", Name: "cust-1", RateLimitID: schemas.Ptr("cust-rl"), CalendarAligned: aligned,
+				Budgets: []tables.TableBudget{{ID: "cust-b", MaxLimit: 100, ResetDuration: month}}}},
+			Teams:     []tables.TableTeam{{ID: "team-1", Name: "team-1", RateLimitID: schemas.Ptr("team-rl"), CalendarAligned: aligned}},
+			ModelConfigs: []tables.TableModelConfig{{ID: "mc-1", ModelName: "gpt-4o", RateLimitID: schemas.Ptr("mc-rl"),
+				BudgetIDs: []string{"mc-b"}, CalendarAligned: aligned}},
+			VirtualKeys: []tables.TableVirtualKey{{
+				ID: "vk-1", Name: "vk-1", Value: *schemas.NewSecretVar("sk-bf-vk-1"), IsActive: schemas.Ptr(true),
+				CalendarAligned: aligned, RateLimitID: schemas.Ptr("vk-rl"),
+				Budgets: []tables.TableBudget{{ID: "vk-b", MaxLimit: 100, ResetDuration: month}},
+				ProviderConfigs: []tables.TableVirtualKeyProviderConfig{{
+					Provider: "openai", Weight: ptrFloat64(1), AllowedModels: []string{"*"}, RateLimitID: schemas.Ptr("pc-rl"),
+					Budgets: []tables.TableBudget{{ID: "pc-b", MaxLimit: 100, ResetDuration: month}},
+				}},
+			}},
+		}
+	}
+	budgetIDs := []string{"vk-b", "pc-b", "team-b", "cust-b", "mc-b"}
+	rateLimitIDs := []string{"vk-rl", "pc-rl", "team-rl", "cust-rl", "mc-rl"}
+	// Every copy of each limit's last reset the in-memory config holds, wherever it is attached.
+	memoryResets := func(governance *configstore.GovernanceConfig) (budgets, tokens map[string][]time.Time) {
+		budgets, tokens = map[string][]time.Time{}, map[string][]time.Time{}
+		addBudgets := func(list ...tables.TableBudget) {
+			for _, b := range list {
+				budgets[b.ID] = append(budgets[b.ID], b.LastReset)
+			}
+		}
+		addRateLimit := func(rl *tables.TableRateLimit) {
+			if rl != nil {
+				tokens[rl.ID] = append(tokens[rl.ID], rl.TokenLastReset)
+			}
+		}
+		addBudgets(governance.Budgets...)
+		for i := range governance.RateLimits {
+			addRateLimit(&governance.RateLimits[i])
+		}
+		for _, vk := range governance.VirtualKeys {
+			addBudgets(vk.Budgets...)
+			addRateLimit(vk.RateLimit)
+			for _, pc := range vk.ProviderConfigs {
+				addBudgets(pc.Budgets...)
+				addRateLimit(pc.RateLimit)
+			}
+		}
+		for _, team := range governance.Teams {
+			addBudgets(team.Budgets...)
+			addRateLimit(team.RateLimit)
+		}
+		for _, customer := range governance.Customers {
+			addBudgets(customer.Budgets...)
+			addRateLimit(customer.RateLimit)
+		}
+		for _, mc := range governance.ModelConfigs {
+			addBudgets(mc.Budgets...)
+			addRateLimit(mc.RateLimit)
+		}
+		return budgets, tokens
+	}
+	for _, mode := range []string{"", SourceOfTruthConfigJSON} {
+		for _, tc := range []struct {
+			name   string
+			opened time.Time
+			// Where the windows stand after the switch: on the boundary, or untouched when already current.
+			want time.Time
+		}{
+			{"window opened before the boundary", boundary.AddDate(0, 0, -10), boundary},
+			{"window opened after the boundary", boundary.Add(now.Sub(boundary) / 2), boundary.Add(now.Sub(boundary) / 2)},
+		} {
+			t.Run(fmt.Sprintf("mode=%q/%s", mode, tc.name), func(t *testing.T) {
+				initTestLogger()
+				ctx := context.Background()
+				tempDir := createTempDir(t)
+				config, fatals := bootGovernance(t, tempDir, mode, declare(false), nil)
+				require.Empty(t, fatals)
+				db := config.ConfigStore.DB()
+				require.NoError(t, db.Exec("UPDATE governance_budgets SET current_usage = 7, last_reset = ?, created_at = ?", tc.opened, tc.opened).Error)
+				require.NoError(t, db.Exec("UPDATE governance_rate_limits SET token_current_usage = 50, token_last_reset = ?, created_at = ?",
+					tc.opened, tc.opened).Error)
+				config.Close(ctx)
+
+				config, fatals = bootGovernance(t, tempDir, mode, declare(true), nil)
+				require.Empty(t, fatals)
+				defer config.Close(ctx)
+				db = config.ConfigStore.DB()
+				for _, owner := range []struct {
+					model any
+					id    string
+				}{{&tables.TableVirtualKey{}, "vk-1"}, {&tables.TableTeam{}, "team-1"}, {&tables.TableCustomer{}, "cust-1"}, {&tables.TableModelConfig{}, "mc-1"}} {
+					var aligned []bool
+					require.NoError(t, db.Model(owner.model).Where("id = ?", owner.id).Pluck("calendar_aligned", &aligned).Error)
+					require.Len(t, aligned, 1, owner.id)
+					assert.True(t, aligned[0], "calendar_aligned was not applied to %s", owner.id)
+				}
+				memBudgets, memTokens := memoryResets(config.GovernanceConfig)
+				for _, id := range budgetIDs {
+					var row tables.TableBudget
+					require.NoError(t, db.First(&row, "id = ?", id).Error)
+					assert.EqualValues(t, 7, row.CurrentUsage, "%s lost its spend", id)
+					assert.True(t, row.LastReset.Equal(tc.want), "%s: last_reset %s, want %s", id, row.LastReset, tc.want)
+					require.NotEmpty(t, memBudgets[id], "%s is not in memory", id)
+					for _, lastReset := range memBudgets[id] {
+						// Inline copies the file declares carry no last reset of their own.
+						if lastReset.IsZero() {
+							continue
+						}
+						assert.True(t, lastReset.Equal(row.LastReset), "%s: memory has last_reset %s, the store %s", id, lastReset, row.LastReset)
+					}
+				}
+				for _, id := range rateLimitIDs {
+					var row tables.TableRateLimit
+					require.NoError(t, db.First(&row, "id = ?", id).Error)
+					assert.EqualValues(t, 50, row.TokenCurrentUsage, "%s lost its token usage", id)
+					assert.True(t, row.TokenLastReset.Equal(tc.want), "%s: token_last_reset %s, want %s", id, row.TokenLastReset, tc.want)
+					require.NotEmpty(t, memTokens[id], "%s is not in memory", id)
+					for _, lastReset := range memTokens[id] {
+						assert.True(t, lastReset.Equal(row.TokenLastReset), "%s: memory has token_last_reset %s, the store %s", id, lastReset, row.TokenLastReset)
+					}
+				}
+				// The governance store loads from the database at boot; its sweep must find nothing due.
+				store, err := governance.NewLocalGovernanceStore(ctx, governance.NewMockLogger(), config.ConfigStore, config.GovernanceConfig, nil, nil)
+				require.NoError(t, err)
+				for _, id := range budgetIDs {
+					live := store.LoadBudget(ctx, id)
+					require.NotNil(t, live, id)
+					assert.True(t, live.IsCalendarAligned, "%s is not aligned in the governance store", id)
+				}
+				assert.Empty(t, store.ResetExpiredBudgetsInMemory(ctx, false, budgetIDs...), "the reset sweep clears the budgets")
+				for _, reset := range store.ResetExpiredRateLimitsInMemory(ctx, false, rateLimitIDs...) {
+					assert.Failf(t, "the reset sweep clears a rate limit", "%+v", reset)
+				}
+			})
+		}
+	}
 }
