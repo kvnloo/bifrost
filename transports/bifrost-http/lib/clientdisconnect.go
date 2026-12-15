@@ -6,6 +6,8 @@ import (
 	"net"
 	"syscall"
 	"time"
+
+	"github.com/maximhq/bifrost/core/schemas"
 )
 
 // DefaultClientDisconnectPollInterval is how often an in-flight request's
@@ -55,13 +57,26 @@ func startClientDisconnectWatcher(conn net.Conn, ctx context.Context, cancel con
 			switch peekClientSocket(raw) {
 			case peekAlive:
 			case peekClosed:
-				cancel()
+				CancelOnClientDisconnect(ctx, cancel)
 				return
 			default:
 				return
 			}
 		}
 	}()
+}
+
+// CancelOnClientDisconnect is the cancel to call when the client is found gone. When core kept this
+// call running (on_client_disconnect), it marks the client gone instead, so the upstream call
+// finishes, its real usage is logged, and core starts no retry or fallback for it.
+func CancelOnClientDisconnect(ctx context.Context, cancel context.CancelFunc) {
+	if bctx, ok := ctx.(*schemas.BifrostContext); ok {
+		if keep, _ := bctx.Value(schemas.BifrostContextKeyCompleteOnClientDisconnect).(bool); keep {
+			bctx.SetValue(schemas.BifrostContextKeyClientDisconnected, true)
+			return
+		}
+	}
+	cancel()
 }
 
 // rawConnOf unwraps TLS and returns the socket's raw handle, or nil when the

@@ -627,6 +627,7 @@ var configstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"add_mcp_client_description_column"}, run: migrationAddMCPClientDescriptionColumn},
 	{IDs: []string{"add_regional_processing_uplift_columns"}, run: migrationAddRegionalProcessingUpliftColumns},
 	{IDs: []string{"add_deferred_tier_pricing_columns"}, run: migrationAddDeferredTierPricingColumns},
+	{IDs: []string{"add_on_client_disconnect_json_column"}, run: migrationAddOnClientDisconnectJSONColumn},
 }
 
 // warpLogEmbeddingColumns are the semantic-search configuration columns added
@@ -18408,6 +18409,28 @@ func migrationAddDeferredTierPricingColumns(ctx context.Context, db *gorm.DB, lo
 	}})
 	if err := m.Migrate(); err != nil {
 		return fmt.Errorf("error while running deferred tier pricing columns migration: %s", err.Error())
+	}
+	return nil
+}
+
+// migrationAddOnClientDisconnectJSONColumn adds the on_client_disconnect_json column to the provider
+// table, backing ProviderConfig.OnClientDisconnect.
+func migrationAddOnClientDisconnectJSONColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "add_on_client_disconnect_json_column"
+	logger.Info("[configstore] starting migration %s", migrationName)
+	defer logger.Info("[configstore] finished migration %s", migrationName)
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			return addColumnIfNotExists(tx, logger, &tables.TableProvider{}, "OnClientDisconnectJSON")
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return dropColumnIfExists(tx.WithContext(ctx), logger, &tables.TableProvider{}, "on_client_disconnect_json")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error running %s migration: %w", migrationName, err)
 	}
 	return nil
 }

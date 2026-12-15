@@ -844,6 +844,7 @@ func (s *RDBConfigStore) UpdateProvidersConfig(ctx context.Context, providers ma
 			PromptCache:              providerConfig.PromptCache,
 			InjectedTools:            providerConfig.InjectedTools,
 			Passthrough:              providerConfig.Passthrough,
+			OnClientDisconnect:       providerConfig.OnClientDisconnect,
 			ConfigHash:               providerConfig.ConfigHash,
 			Status:                   providerConfig.Status,
 			Description:              providerConfig.Description,
@@ -1143,6 +1144,7 @@ func (s *RDBConfigStore) UpdateProvider(ctx context.Context, provider schemas.Mo
 	dbProvider.PromptCache = configCopy.PromptCache
 	dbProvider.InjectedTools = configCopy.InjectedTools
 	dbProvider.Passthrough = configCopy.Passthrough
+	dbProvider.OnClientDisconnect = configCopy.OnClientDisconnect
 	dbProvider.ConfigHash = configCopy.ConfigHash
 
 	// Save the updated provider
@@ -1350,6 +1352,7 @@ func (s *RDBConfigStore) AddProvider(ctx context.Context, provider schemas.Model
 		PromptCache:              configCopy.PromptCache,
 		InjectedTools:            configCopy.InjectedTools,
 		Passthrough:              configCopy.Passthrough,
+		OnClientDisconnect:       configCopy.OnClientDisconnect,
 		ConfigHash:               configCopy.ConfigHash,
 	}
 	// Create the provider
@@ -1542,6 +1545,7 @@ func (s *RDBConfigStore) GetProvidersConfig(ctx context.Context) (map[schemas.Mo
 			PromptCache:              dbProvider.PromptCache,
 			InjectedTools:            dbProvider.InjectedTools,
 			Passthrough:              dbProvider.Passthrough,
+			OnClientDisconnect:       dbProvider.OnClientDisconnect,
 			ConfigHash:               dbProvider.ConfigHash,
 			Status:                   dbProvider.Status,
 			Description:              dbProvider.Description,
@@ -1581,6 +1585,7 @@ func (s *RDBConfigStore) GetProviderConfig(ctx context.Context, provider schemas
 		PromptCache:              dbProvider.PromptCache,
 		InjectedTools:            dbProvider.InjectedTools,
 		Passthrough:              dbProvider.Passthrough,
+		OnClientDisconnect:       dbProvider.OnClientDisconnect,
 		ConfigHash:               dbProvider.ConfigHash,
 		Status:                   dbProvider.Status,
 		Description:              dbProvider.Description,

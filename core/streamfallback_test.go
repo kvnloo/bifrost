@@ -1126,6 +1126,39 @@ func TestStreamRetryBudgetWhenUpstreamClosesBeforeHeaders(t *testing.T) {
 // is what this test measures: Shutdown waits for every worker to exit. The
 // loop must also leave the backoff as a cancellation, not as one more attempt:
 // the attempt trail keeps exactly the attempt that ran.
+// A call kept running after its client left (on_client_disconnect) gets no paid retry.
+func TestRetryStopsWhenClientDisconnected(t *testing.T) {
+	ln, accepted, _ := newClosingListener(t)
+
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, "http://"+ln.Addr().String())
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 2
+	account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffInitial = 10 * time.Millisecond
+	account.configs[schemas.OpenAI].NetworkConfig.RetryBackoffMax = 10 * time.Millisecond
+	account.SetKeysForProvider(schemas.OpenAI, []schemas.Key{
+		{ID: "primary-key", Value: *schemas.NewSecretVar("sk-primary"), Models: schemas.WhiteList{"*"}, Weight: 100},
+	})
+	client, err := Init(context.Background(), schemas.BifrostConfig{Account: account, Logger: NewDefaultLogger(schemas.LogLevelError)})
+	if err != nil {
+		t.Fatalf("failed to initialize bifrost: %v", err)
+	}
+	t.Cleanup(client.Shutdown)
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyClientDisconnected, true)
+	_, bifrostErr := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI,
+		Model:    "gpt-4o-mini",
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+	})
+	if bifrostErr == nil {
+		t.Fatal("expected the failed attempt's error")
+	}
+	if got := accepted.Load(); got != 1 {
+		t.Fatalf("upstream accepted %d connection(s), want 1: a client that left must not be retried", got)
+	}
+}
+
 func TestRetryBackoffStopsWhenRequestCancelled(t *testing.T) {
 	ln, accepted, closed := newClosingListener(t)
 

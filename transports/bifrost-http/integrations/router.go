@@ -3093,7 +3093,7 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 			sendHeartbeat := func() bool {
 				return reader.SendHeartbeatWithFraming(heartbeatFraming)
 			}
-			heartbeatDone, heartbeatExited = lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, sendHeartbeat, cancel)
+			heartbeatDone, heartbeatExited = lib.StartSSEHeartbeat(lib.DefaultSSEHeartbeatInterval, sendHeartbeat, func() { lib.CancelOnClientDisconnect(bifrostCtx, cancel) })
 		}
 
 		defer func() {
@@ -3474,7 +3474,8 @@ func (g *GenericRouter) handleStreaming(ctx *fasthttp.RequestCtx, bifrostCtx *sc
 				}
 
 				if !sent {
-					cancel() // Client disconnected, cancel upstream stream
+					// Client disconnected: cancel upstream, unless on_client_disconnect keeps it running.
+					lib.CancelOnClientDisconnect(bifrostCtx, cancel)
 					// Drain remaining chunks so the provider goroutine's defer
 					// (HandleStreamCancellation -> PostLLMHook -> storeOrEnqueueEntry) finishes
 					// before our own defer fires traceCompleter. Without this, Inject runs

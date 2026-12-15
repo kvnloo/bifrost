@@ -6243,6 +6243,9 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 
 	// Try fallbacks in order
 	for i, fallback := range fallbacks {
+		if clientDisconnected(ctx) {
+			break
+		}
 		ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, i+1)
 		bifrost.logger.Debug("trying fallback provider %s with model %s", fallback.Provider, fallback.Model)
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Trying fallback %d/%d: %s/%s (previous attempt failed: %s)", i+1, len(fallbacks), fallback.Provider, fallback.Model, routingErrorSummary(lastErr)))
@@ -6512,6 +6515,9 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 
 	// Try fallbacks in order
 	for i, fallback := range fallbacks {
+		if clientDisconnected(ctx) {
+			break
+		}
 		ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, i+1)
 		ctx.AppendRoutingEngineLog(schemas.RoutingEngineCore, schemas.LogLevelInfo, fmt.Sprintf("Trying fallback %d/%d: %s/%s (previous attempt failed: %s)", i+1, len(fallbacks), fallback.Provider, fallback.Model, routingErrorSummary(lastErr)))
 		ctx.SetValue(schemas.BifrostContextKeyFallbackRequestID, uuid.New().String())
@@ -7491,6 +7497,10 @@ func executeRequestWithRetries[T any](
 	lastWasStructuredOutputForceTool := false
 
 	for attempts = 0; attempts <= config.NetworkConfig.MaxRetries+extraAttempts; attempts++ {
+		// A client that left while its call was kept running gets no further paid attempt.
+		if attempts > 0 && clientDisconnected(ctx) {
+			break
+		}
 		ctx.SetValue(schemas.BifrostContextKeyNumberOfRetries, attempts)
 
 		// Reset the trail on the first attempt so a reused caller context
@@ -8494,6 +8504,12 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			req.Context.SetValue(schemas.BifrostContextKeyWaitForUsage, true)
 		} else {
 			req.Context.ClearValue(schemas.BifrostContextKeyWaitForUsage)
+		}
+		// Set or cleared per attempt so a fallback never inherits another provider's choice.
+		if completeOnClientDisconnect(req.Context, config.OnClientDisconnect, baseProvider, model, &req.BifrostRequest) {
+			req.Context.SetValue(schemas.BifrostContextKeyCompleteOnClientDisconnect, true)
+		} else {
+			req.Context.ClearValue(schemas.BifrostContextKeyCompleteOnClientDisconnect)
 		}
 
 		bifrost.endCoreSpan(workerSetupSpan)
