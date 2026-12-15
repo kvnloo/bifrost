@@ -4373,15 +4373,17 @@ func (s *BifrostHTTPServer) Start() error {
 		if s.webrtcLiveHandler != nil {
 			s.webrtcLiveHandler.Close()
 		}
-		// Create shutdown context with timeout
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		// Perform graceful shutdown
-		if err := s.Server.Shutdown(); err != nil {
+		// Perform graceful drain. It gets a budget of its own, so a stream that
+		// stays open cannot hold the stop until the supervisor kills the process.
+		if err := drainHTTPServer(s.Server, shutdownDrainTimeout); err != nil {
 			logger.Error("error during graceful shutdown: %v", err)
 		} else {
 			logger.Info("server gracefully shutdown")
 		}
+		// Create shutdown context with timeout. It starts after the drain, so
+		// the cleanup below keeps its whole budget.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 		// After the server: an in-flight /v1/mcp call finishes its /api hop first.
 		// Bounded by the shutdown timeout, so a stuck /api handler cannot hold it.
 		if err := s.bifrostMCPExec.Shutdown(shutdownCtx); err != nil {
@@ -4476,6 +4478,21 @@ func (s *BifrostHTTPServer) Start() error {
 		return err
 	}
 	return nil
+}
+
+// shutdownDrainTimeout bounds how long a graceful stop waits for in-flight
+// requests, open streams included, before it moves on to cleanup.
+const shutdownDrainTimeout = 20 * time.Second
+
+// drainHTTPServer stops srv from accepting connections and waits up to timeout
+// for in-flight requests to finish. fasthttp's Shutdown() waits indefinitely
+// for every connection to go idle, so one open stream would block it forever.
+// On timeout this returns the context error and leaves the open connections to
+// the process exit that follows cleanup.
+func drainHTTPServer(srv *fasthttp.Server, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return srv.ShutdownWithContext(ctx)
 }
 
 // cleanupAfterServeError releases what Start had set up when Serve itself
